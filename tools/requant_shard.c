@@ -7,7 +7,7 @@
 //   requant_shard [--imatrix imatrix.gguf] in.gguf out.gguf <type> [name-substring=<type>|keep ...]
 //
 // <type> applies to every BF16 tensor with 2+ dims; overrides are matched in order, first hit
-// wins. F32 tensors are only converted when an override names them.
+// wins. F32 and Q8_0 tensors (2+ dims) are only converted when an override names them.
 //
 // --imatrix takes a GGUF imatrix (<name>.in_sum2 / <name>.counts, as written by llama-imatrix)
 // and passes the mean squared activations to the quantizer. A tensor whose in_sum2 holds k
@@ -109,7 +109,7 @@ int main(int argc, char ** argv) {
         for (int k = 0; k < n_ov; ++k) {
             if (strstr(name, ov_pat[k])) { to = ov_type[k]; break; }
         }
-        if (to != KEEP && t->type != GGML_TYPE_BF16 && t->type != GGML_TYPE_F32) to = KEEP;
+        if (to != KEEP && ((t->type != GGML_TYPE_BF16 && t->type != GGML_TYPE_F32 && t->type != GGML_TYPE_Q8_0) || ggml_n_dims(t) < 2)) to = KEEP;
         if (to != KEEP && t->ne[0] % ggml_blck_size(to) != 0) {
             fprintf(stderr, "%s: row %lld not a multiple of %s blocks, kept\n", name, (long long) t->ne[0], ggml_type_name(to));
             to = KEEP;
@@ -139,6 +139,8 @@ int main(int argc, char ** argv) {
                     const char * s = src + (r0 + r) * row_in;
                     if (t->type == GGML_TYPE_BF16) {
                         ggml_bf16_to_fp32_row((const ggml_bf16_t *) s, f + r * ne0, ne0);
+                    } else if (t->type == GGML_TYPE_Q8_0) {
+                        ggml_get_type_traits(GGML_TYPE_Q8_0)->to_float(s, f + r * ne0, ne0);
                     } else {
                         memcpy(f + r * ne0, s, sizeof(float) * ne0);
                     }

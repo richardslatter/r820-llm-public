@@ -1,0 +1,12 @@
+[Unit]
+Description=GPU persistence and PCIe MaxReadReq=4096 for faster uploads. 44:00.0 is the GPU here: see lspci
+After=multi-user.target nvidia-persistenced.service
+
+[Service]
+Type=oneshot
+ExecStart=-/usr/bin/nvidia-smi -pm 1
+ExecStart=-/usr/bin/setpci -s 44:00.0 CAP_EXP+8.w=513f
+RemainAfterExit=yes
+
+[Install]
+WantedBy=multi-user.target

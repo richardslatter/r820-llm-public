@@ -1,27 +1,36 @@
 # r820-llm
 
-[![Real time: a 1,996-token prompt at 99 tok/s, then decode at 11.9 tok/s with the MTP draft](media/r820-deepseek-demo.gif)](media/r820-deepseek-demo.mp4?raw=true)
+[![Real time: a 5,721-token prompt at 232 tok/s, then decode at up to 20.5 tok/s with the MTP draft](media/r820-deepseek-demo.gif)](media/r820-deepseek-demo.mp4?raw=true)
 
-Real time: a 1,996-token prompt at 99 tok/s, then decode at 11.9 tok/s with the MTP draft ([MP4](media/r820-deepseek-demo.mp4?raw=true)).
+Real time: a 5,721-token prompt at 232 tok/s, then two classes rewritten with their bugs fixed at **up to 20.5 tok/s** over 3 s (18.8 on average, 946 tokens) with the MTP draft ([MP4](media/r820-deepseek-demo.mp4?raw=true)). Recorded on the abliterated model; the standard one averages 17.8 and peaks at 20.4 on the same prompt.
 
 DeepSeek V4.1 Flash (552B MoE) on a 2012 Dell PowerEdge R820, with no new parts.
 
 - 4 × Xeon E5-4640 (Sandy Bridge: AVX only, no AVX2, FMA or F16C), 64 threads, 4 NUMA nodes.
 - 768 GB DDR3-1333 (48 × 16 GB).
 - Quadro P2200 (Pascal, 5 GB).
-- Model: Unsloth's UD-Q8_K_XL with the BF16 dense weights requantised to Q6_K. The experts stay MXFP4. It runs from a RAM disk.
-- Engine: [ik_llama.cpp](https://github.com/ikawrakow/ik_llama.cpp) at `bdebfb6a` with `ik_llama/r820.patch`: an AVX1 port, native 128-bit kernels, a NUMA-local engine, and the GPU taking half of every dense matmul in decode and most of the prompt work.
+- Model: Unsloth's UD-Q8_K_XL of the 1214 release, with the BF16 dense weights requantised to Q6_K. The experts stay MXFP4, repacked losslessly. It runs from a RAM disk, standard or abliterated.
+- Engine: [ik_llama.cpp](https://github.com/ikawrakow/ik_llama.cpp) at `bdebfb6a` with `ik_llama/r820.patch`: an AVX1 port, a NUMA-local engine, and the GPU taking about half of every dense matmul in decode and most of the prompt work.
 
-**Decode 9.95 tok/s, prefill 101 tok/s.** With the model's MTP draft (DSpark), code decodes at 12–13 tok/s.
+## Setup
 
-Build with `scripts/build-cuda.sh`, make the Q6_K model on the RAM disk with `scripts/make-dq6k.sh`, serve with `tools/serve-best.sh`.
+Ubuntu 26.04, NVIDIA driver 580, `nvidia-cuda-toolkit` 12.4, `g++-13`, `libsimde-dev`, `ninja-build`, `cmake`. The settings are for this machine: four NUMA nodes, 64 threads, a 5 GB Pascal card.
+
+1. `scripts/build-cuda.sh` clones ik_llama.cpp, applies the patch and builds it.
+2. Download `UD-Q8_K_XL` and the DSpark draft from [unsloth/DeepSeek-V4.1-Flash-1214-GGUF](https://huggingface.co/unsloth/DeepSeek-V4.1-Flash-1214-GGUF) (~516 GB; the command is in the next script).
+3. `scripts/make-model.sh <download>` makes the model on a RAM disk in `/mnt/models` (~475 GiB). It is gone after a reboot. With `ABL=1` it also makes the abliterated model.
+4. `tools/serve.sh` serves it on :8080: OpenAI API, web UI, tools, thinking, 1M context. `VARIANT=abl` serves the abliterated model.
+
+The abliterated model is the refusal edit published by D-Voss in [deepseek-v4.1-flash-1214-abliterated-ara](https://huggingface.co/D-Voss/deepseek-v4.1-flash-1214-abliterated-ara) (MIT), applied to 62 dense matrices before they are requantised. It takes 8 GB more, since the experts are shared, and runs at the same speed. Perplexity on wikitext is level with the standard model (2.81 and 2.84 ± 0.24).
+
+`system/` holds the host's settings. `grub-cmdline.txt` includes `mitigations=off`, which turns off the CPU's security mitigations: leave it out if the machine runs anything you don't trust. The power profile in the BIOS is performance, with C-states off, and a power cap left in the iDRAC cost a fifth of the speed until it was removed.
 
 ## Decode
 
-`llama-bench` tg32, 64 threads. Each row adds one change to the row above.
+64 threads. Each row adds one change to the row above. The rows without a draft are `llama-bench` tg32. The rows from **+ MTP draft** on are served coding answers, which vary with what the model writes; best is short or repeated code. They were measured as each change arrived, so the first starts from 11.73, not 12.3.
 
 | Change | tok/s |
-|---|---|
+|---|---:|
 | Stock llama.cpp, model as downloaded (BF16 dense) | 0.43 |
 | Dense weights BF16 → Q8_0 | 1.22 |
 | Server power limits removed | 1.58 |
@@ -29,52 +38,54 @@ Build with `scripts/build-cuda.sh`, make the Q6_K model on the RAM disk with `sc
 | NUMA-local engine: threads pinned per node, each weight's row quarters on their node | 3.27 |
 | Native 128-bit matmul kernels | 3.90 |
 | Two-level NUMA barrier, even split for small matmuls | 5.08 |
-| NUMA-local output projection, Engram projections placed | 5.66 |
-| Exact fp16 without F16C, decode flash attention for the shared K/V head, split norms | 5.94 |
-| Dense weights Q8_0 → Q6_K with its own kernel | 6.52 |
-| Lazy K/V concat, small ops over all threads | 6.68 |
-| Half the rows of every dense matmul on the GPU (persistent kernel polling pinned memory) | 7.80 |
-| Shared expert on the GPU beside the routed experts | 8.29 |
-| Allocator plans kept per graph shape, router in Q8_0 | 8.87 |
-| Activations quantised straight into the GPU's pinned buffer | 9.04 |
-| Rope tables per thread, one-row ops over all threads | 9.41 |
-| One decode graph shape reused every token; the expert router and hyper-connection steps as one node each | 9.82 |
-| **Attention masks built once per graph, tiny nodes on one thread behind one barrier, the MoE output add fused, fp16 rows with SSE4.1** | **9.95** |
+| NUMA-local output projection, Engram projections placed, exact fp16 without F16C, split norms | 5.94 |
+| Dense weights Q8_0 → Q6_K with its own kernel, lazy K/V concat | 6.68 |
+| Half of every dense matmul and the shared expert on the GPU (persistent kernel polling pinned memory) | 8.29 |
+| Allocator plans kept per graph shape, router in Q8_0, activations quantised into the GPU's pinned buffer | 9.41 |
+| One decode graph reused every token, router and hyper-connection steps as one node each | 9.95 |
+| GPU weight loads kept in flight, attention inside each node, Q and K/V projections as one weight | 11.19 |
+| Plans and attention's K rows kept between tokens, 16-byte GPU transfers | 11.73 |
+| Faster Q6_K GPU kernel (~160 GB/s of 200) | 11.81 |
+| Experts repacked with 2-bit scale codes: 4% fewer bytes to read | 11.90 |
+| Engram projections on the GPU while the CPU reads experts, expert rows in turns across a socket's threads, Engram table mapped at load | 12.09 |
+| **GPU weights without padding, larger GPU shares in the room that frees** | **12.3** |
+| **+ MTP draft** (DSpark), 5 tokens a round, sharing the model's sampling noise | 12.2 |
+| + Draft checked in batches with their own AVX1 kernels, its Markov head on all threads | 13.4 |
+| + Indexer's top-k on the GPU, the draft stops where its confidence head says it no longer pays | 13.6, best 16.8 |
+| + Suffix drafting: 7 tokens a round once 14 repeat the conversation | 13.3, best 18.1 |
+| + Block verification keeps more of each draft; packed experts | 13.1, best 18.3 |
+| **+ Engram projections early, GPU weights without padding, with the draft** | **12.7–13.8, best 20.6** |
 
 ## Prefill
 
-Each row adds one change to the row above.
+Each row adds one change to the row above. The rows are from different tests as it got faster: 512 tokens, then wikitext in batches of 2048, then served prompts.
 
-| Change | Test | tok/s |
-|---|---|---|
-| Stock llama.cpp, model as downloaded | 7-token prompt | 4.2 |
-| ik_llama.cpp, NUMA-local engine, CPU only | pp512 | 10.6 |
-| Batched AVX1 kernels for the MXFP4 experts and Q6_K dense | pp512 | 23.9 |
-| CUDA build: large batches on the GPU | pp512 | 26.1 |
-| Prompt attention on the GPU, dense weights pinned for uploads | pp512 | 35.1 |
-| Attention as gathered GEMMs (each query chunk reads only the K/V rows it can see) | pp512 | 41.9 |
-| The busiest experts of each batch on the GPU while the CPU does the rest | pp512 | 62.7 |
-| Experts' GPU output kept on the device, pinned buffers on the GPU's node | wikitext, 3 × 2048 | 73.8 |
-| Next layer's likely experts uploaded during attention, attention weights staged | wikitext | 81.0 |
-| 2048-token batches, faster row copies | wikitext | 85.6 |
-| dp4a GPU matmul kernels for MXFP4 and Q6_K | wikitext | 94.0 |
-| **Prompt attention on dp4a** | wikitext | **101.2** |
+| Change | tok/s |
+|---|---:|
+| Stock llama.cpp, model as downloaded | 4.2 |
+| ik_llama.cpp, NUMA-local engine, CPU only | 10.6 |
+| Batched AVX1 kernels for the MXFP4 experts and Q6_K dense | 23.9 |
+| Prompt attention on the GPU as gathered GEMMs, dense weights pinned for uploads | 41.9 |
+| The busiest experts of each batch on the GPU while the CPU does the rest | 62.7 |
+| Experts' GPU output kept on the device, next layer's experts uploaded early, 2048-token batches | 85.6 |
+| dp4a GPU kernels for matmuls and attention, shared expert on the GPU | 114.2 |
+| Int8 softmax output, early Engram gathers, a prior for which experts are busy | 127.6 |
+| Decoder replay: layers 21–39 only on a prompt's last 256 tokens | 189–198 |
+| Sparse dp4a attention and indexer, PCIe read requests of 4096 bytes | 212 |
+| **CPU and GPU expert work interleaved, 8-bit activations shared by a layer's experts** | **228–235** |
 
 ## What didn't work
 
-- **512 GB at 1600 MT/s in place of 768 GB at 1333.** Minimal gains: +2–4% decode, prompts unchanged.
+- **512 GB at 1600 MT/s in place of 768 GB at 1333.** +2–4% decode, prompts unchanged.
 - **Dense layers on the GPU through ggml's scheduler.** Each CPU↔GPU hand-off costs 100–165 µs: 13–19% slower.
-- **More than half of each dense matmul on the GPU.** The P2200's Q6_K kernel reads at ~115 of ~200 GB/s.
-- **Faster MXFP4 expert kernels.** The experts already stream at the memory ceiling.
-- **Other ways of moving activations between sockets** (split or per-socket quantisation, node-local copies). No gain.
-- **Small ops on one socket, a barrier without shared counters.** ~3.6 µs per barrier is the floor on four sockets.
-- **Prefetching the next matmul's weights into L3.** 4% slower.
-- **A VRAM expert cache.** It would serve ~17% of expert reads.
-- **Fewer threads,** for the experts or overall. Slower.
-- **Prefill: prefetching the next GPU split, a larger GPU expert ring.** Nothing to hide the prefetch behind; the expert phase is CPU-bound.
+- **More than ~60% of each dense matmul on the GPU.** The card becomes the slower half.
+- **Faster MXFP4 expert kernels, fewer threads.** The experts already stream at the memory ceiling, ~110 GB/s.
+- **Prefetching weights into L3, a VRAM expert cache.** 4% slower, and ~17% of expert reads served.
+- **Pinning only the busiest experts,** to free the GPU memory the driver spends on page tables. Which are busy depends on the text: code prompts halved in speed.
 - **The draft on the GPU.** 10% slower than on the CPU.
-- **Draft-free speculation.** Gains only where the output repeats the prompt.
-- **4-bit dense weights, 5 of 6 experts (`-ser`).** +5–11%, but KLD 0.07–0.15 against 0.018.
+- **Longer drafts, draft trees, suffix drafts on shorter matches.** More experts to read than tokens gained.
+- **4-bit dense weights, 5 of 6 experts.** +5–11%, but KLD 0.07–0.15 against 0.018.
+- **Write-combined memory, prefetcher settings, a GPU overclock.** Slower, level, and locked by the driver.
 
 ## The server
 
