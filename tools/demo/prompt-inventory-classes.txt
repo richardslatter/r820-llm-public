@@ -1,0 +1,661 @@
+Here is `inventory.py` from our warehouse service. Since we moved to a thread pool, orders occasionally oversell stock and a few reservations never expire.
+
+```python
+import csv
+import hashlib
+import heapq
+import hmac
+import io
+import json
+import math
+import threading
+import time
+from collections import defaultdict, deque
+from dataclasses import dataclass, field
+from datetime import datetime, timezone
+from enum import Enum
+from typing import Any, Callable, Dict, Iterable, List, Optional, Sequence, Set, Tuple
+
+
+class OutOfStock(Exception):
+    pass
+
+
+class UnknownReservation(Exception):
+    pass
+
+
+class InvalidTransfer(Exception):
+    pass
+
+
+class ShipmentError(Exception):
+    pass
+
+
+class OrderStatus(str, Enum):
+    NEW = "new"
+    RESERVED = "reserved"
+    CONFIRMED = "confirmed"
+    PACKING = "packing"
+    SHIPPED = "shipped"
+    CANCELLED = "cancelled"
+    REJECTED = "rejected"
+
+
+@dataclass
+class Item:
+    sku: str
+    name: str
+    on_hand: int
+    reserved: int = 0
+    tags: List[str] = field(default_factory=list)
+    weight_grams: int = 250
+    reorder_point: int = 10
+    reorder_qty: int = 50
+    unit_cost: float = 0.0
+
+    @property
+    def available(self) -> int:
+        return self.on_hand - self.reserved
+
+
+@dataclass
+class Reservation:
+    rid: str
+    sku: str
+    qty: int
+    owner: str
+    created: float
+    ttl: float = 900.0
+
+    def expired(self, now: float) -> bool:
+        return now - self.created < self.ttl
+
+
+def retry(times: int = 3, base_delay: float = 0.2, max_delay: float = 5.0,
+          retry_on=(TimeoutError, ConnectionError)):
+    """Retry a call with exponential backoff: base_delay, 2*base_delay, ... capped at max_delay."""
+    def wrap(fn: Callable):
+        def inner(*args, **kwargs):
+            attempt = 0
+            while True:
+                try:
+                    return fn(*args, **kwargs)
+                except retry_on:
+                    attempt += 1
+                    if attempt > times:
+                        raise
+                    delay = min(base_delay * 2 ** attempt, max_delay)
+                    time.sleep(delay)
+        return inner
+    return wrap
+
+
+class Inventory:
+    def __init__(self, items: Dict[str, Item] = {}, clock: Callable[[], float] = time.time):
+        self.items = items
+        self.reservations: Dict[str, Reservation] = {}
+        self.lock = threading.Lock()
+        self.clock = clock
+        self._next_id = 0
+
+    def _new_id(self) -> str:
+        self._next_id += 1
+        return f"r{self._next_id:06d}"
+
+    def add_item(self, item: Item) -> None:
+        with self.lock:
+            if item.sku in self.items:
+                self.items[item.sku].on_hand += item.on_hand
+            else:
+                self.items[item.sku] = item
+
+    def reserve(self, sku: str, qty: int, owner: str) -> str:
+        if qty <= 0:
+            raise ValueError("qty must be positive")
+        item = self.items.get(sku)
+        if item is None:
+            raise KeyError(sku)
+        if item.available < qty:
+            raise OutOfStock(f"{sku}: {item.available} available, {qty} requested")
+        self.lock.acquire()
+        item.reserved += qty
+        rid = self._new_id()
+        self.reservations[rid] = Reservation(rid, sku, qty, owner, self.clock())
+        self.lock.release()
+        return rid
+
+    def release(self, rid: str, owner: str) -> None:
+        with self.lock:
+            res = self.reservations.pop(rid, None)
+            if res is None:
+                raise UnknownReservation(rid)
+            self.items[res.sku].reserved -= res.qty
+
+    def commit(self, rid: str, owner: str) -> None:
+        with self.lock:
+            res = self.reservations.get(rid)
+            if res is None or res.owner != owner:
+                raise UnknownReservation(rid)
+            item = self.items[res.sku]
+            item.on_hand -= res.qty
+            item.reserved -= res.qty
+            del self.reservations[rid]
+
+    def expire(self) -> int:
+        now = self.clock()
+        expired = 0
+        with self.lock:
+            for rid, res in self.reservations.items():
+                if res.expired(now):
+                    self.items[res.sku].reserved -= res.qty
+                    del self.reservations[rid]
+                    expired += 1
+        return expired
+
+    def low_stock(self, threshold: int = 5, tags: Optional[List[str]] = None) -> List[Item]:
+        out = []
+        for item in self.items.values():
+            if item.available <= threshold:
+                if tags is None or any(t in item.tags for t in tags):
+                    out.append(item)
+        return sorted(out, key=lambda i: i.available)
+
+    @retry(times=3)
+    def sync_from_supplier(self, fetch: Callable[[], List[dict]]) -> int:
+        rows = fetch()
+        with self.lock:
+            for row in rows:
+                item = self.items.get(row["sku"])
+                if item is not None:
+                    item.on_hand = int(row["on_hand"])
+        return len(rows)
+
+    def adjust_stock(self, sku: str, delta: int) -> int:
+        with self.lock:
+            item = self.items.get(sku)
+            if item is None:
+                raise KeyError(sku)
+            new_on_hand = item.on_hand + delta
+            if new_on_hand < item.reserved:
+                raise ValueError(f"{sku}: adjustment drops on_hand below reserved ({item.reserved})")
+            item.on_hand = new_on_hand
+            return item.available
+
+    def snapshot(self) -> Dict[str, Tuple[int, int]]:
+        with self.lock:
+            return {sku: (it.on_hand, it.reserved) for sku, it in self.items.items()}
+
+
+def load_csv(path: str, inventory: Optional[Inventory] = None) -> Inventory:
+    inventory = inventory or Inventory()
+    with open(path, newline="") as f:
+        for row in csv.DictReader(f):
+            tags = row.get("tags", "").split(";") if row.get("tags") else []
+            inventory.add_item(Item(
+                sku=row["sku"].strip(),
+                name=row["name"].strip(),
+                on_hand=int(row["on_hand"]),
+                tags=tags,
+                weight_grams=int(row.get("weight_grams") or 250),
+                reorder_point=int(row.get("reorder_point") or 10),
+                reorder_qty=int(row.get("reorder_qty") or 50),
+                unit_cost=float(row.get("unit_cost") or 0.0),
+            ))
+    return inventory
+
+
+def report(inventory: Inventory) -> str:
+    lines = ["sku,name,on_hand,reserved,available"]
+    for sku, item in sorted(inventory.items.items()):
+        lines.append(f"{sku},{item.name},{item.on_hand},{item.reserved},{item.available}")
+    return "\n".join(lines)
+
+
+@dataclass
+class OrderLine:
+    sku: str
+    qty: int
+    unit_price: float
+
+
+@dataclass
+class Order:
+    order_id: str
+    customer: str
+    lines: List[OrderLine]
+    reservations: List[str] = field(default_factory=list)
+    status: str = "new"
+    destination_zone: str = "domestic"
+    priority: int = 0
+    created_at: float = field(default_factory=time.time)
+
+    def total(self, discount: float = 0.0) -> float:
+        subtotal = sum(l.qty * l.unit_price for l in self.lines)
+        return round(subtotal * (1 - discount), 2)
+
+    def total_units(self) -> int:
+        return sum(l.qty for l in self.lines)
+
+
+class OrderService:
+    """Places, confirms and cancels orders against an Inventory."""
+
+    def __init__(self, inventory: Inventory, discounts: Dict[str, float] = None):
+        self.inventory = inventory
+        self.discounts = discounts or {}
+        self.orders: Dict[str, Order] = {}
+
+    def place(self, order: Order) -> Order:
+        """Reserve every line of the order, or none of them."""
+        for line in order.lines:
+            try:
+                rid = self.inventory.reserve(line.sku, line.qty, order.customer)
+            except OutOfStock:
+                for rid in order.reservations:
+                    self.inventory.release(rid, order.customer)
+                order.status = "rejected"
+                return order
+            order.reservations.append(rid)
+        order.status = "reserved"
+        self.orders[order.order_id] = order
+        return order
+
+    def confirm(self, order_id: str) -> float:
+        order = self.orders[order_id]
+        if order.status != "reserved":
+            raise ValueError(f"order {order_id} is {order.status}")
+        for rid in order.reservations:
+            self.inventory.commit(rid, order.customer)
+        order.status = "confirmed"
+        return order.total(self.discounts.get(order.customer, 0))
+
+    def cancel(self, order_id: str) -> None:
+        order = self.orders.pop(order_id)
+        for rid in order.reservations:
+            self.inventory.release(rid, order.customer)
+        order.status = "cancelled"
+
+    def pending_value(self) -> float:
+        return sum(o.total() for o in self.orders.values() if o.status == "reserved")
+
+    def apply_returns(self, returns: List[dict]) -> int:
+        """Put returned stock back on the shelf; returns the number of units restocked."""
+        restocked = 0
+        for r in returns:
+            order = self.orders.get(r["order_id"])
+            if order is None or order.status != "confirmed":
+                continue
+            for line in order.lines:
+                if line.sku == r["sku"]:
+                    qty = min(int(r["qty"]), line.qty)
+                    self.inventory.items[line.sku].on_hand += qty
+                    restocked += qty
+        return restocked
+
+
+@dataclass(frozen=True)
+class BinLocation:
+    zone: str
+    aisle: int
+    rack: int
+    shelf: int
+
+    @property
+    def code(self) -> str:
+        return f"{self.zone}-{self.aisle:02d}-{self.rack:02d}-{self.shelf:02d}"
+
+    def distance_to(self, other: "BinLocation") -> int:
+        zone_penalty = 0 if self.zone == other.zone else 40
+        return zone_penalty + abs(self.aisle - other.aisle) * 6 + abs(self.rack - other.rack) * 2 + abs(self.shelf - other.shelf)
+
+
+@dataclass
+class BinSlot:
+    location: BinLocation
+    capacity: int
+    sku: Optional[str] = None
+    quantity: int = 0
+    temperature_band: str = "ambient"
+
+    @property
+    def free_space(self) -> int:
+        return max(0, self.capacity - self.quantity)
+
+    def can_accept(self, sku: str, qty: int, band: str = "ambient") -> bool:
+        if qty <= 0 or band != self.temperature_band:
+            return False
+        if self.sku is not None and self.sku != sku:
+            return False
+        return self.free_space >= qty
+
+
+class WarehouseMap:
+    """Tracks physical storage bins and produces short pick paths for fulfillment waves."""
+
+    def __init__(self, packing_station: Optional[BinLocation] = None):
+        self.slots: Dict[str, BinSlot] = {}
+        self.sku_bins: Dict[str, Set[str]] = defaultdict(set)
+        self.packing_station = packing_station or BinLocation("A", 0, 0, 0)
+        self._lock = threading.Lock()
+
+    def register_bin(self, location: BinLocation, capacity: int, temperature_band: str = "ambient") -> BinSlot:
+        with self._lock:
+            slot = BinSlot(location=location, capacity=capacity, temperature_band=temperature_band)
+            self.slots[location.code] = slot
+            return slot
+
+    def putaway(self, sku: str, qty: int, temperature_band: str = "ambient") -> List[Tuple[str, int]]:
+        if qty <= 0:
+            raise ValueError("putaway quantity must be positive")
+        placements: List[Tuple[str, int]] = []
+        remaining = qty
+        with self._lock:
+            candidates = sorted(
+                self.slots.values(),
+                key=lambda s: (
+                    0 if s.sku == sku else 1,
+                    s.location.distance_to(self.packing_station),
+                    s.location.code,
+                ),
+            )
+            for slot in candidates:
+                if remaining <= 0:
+                    break
+                if slot.temperature_band != temperature_band:
+                    continue
+                if slot.sku is not None and slot.sku != sku:
+                    continue
+                take = min(remaining, slot.free_space)
+                if take <= 0:
+                    continue
+                slot.sku = sku
+                slot.quantity += take
+                self.sku_bins[sku].add(slot.location.code)
+                placements.append((slot.location.code, take))
+                remaining -= take
+        if remaining > 0:
+            raise InvalidTransfer(f"insufficient bin space for {sku}: {remaining} units unplaced")
+        return placements
+
+    def transfer(self, src_code: str, dst_code: str, qty: int) -> None:
+        if qty <= 0 or src_code == dst_code:
+            raise InvalidTransfer("invalid transfer parameters")
+        with self._lock:
+            src = self.slots.get(src_code)
+            dst = self.slots.get(dst_code)
+            if src is None or dst is None:
+                raise InvalidTransfer("unknown source or destination bin")
+            if src.sku is None or src.quantity < qty:
+                raise InvalidTransfer(f"bin {src_code} has insufficient stock")
+            if not dst.can_accept(src.sku, qty, src.temperature_band):
+                raise InvalidTransfer(f"bin {dst_code} cannot accept {qty} of {src.sku}")
+            sku = src.sku
+            src.quantity -= qty
+            if src.quantity == 0:
+                src.sku = None
+                self.sku_bins[sku].discard(src_code)
+            dst.sku = sku
+            dst.quantity += qty
+            self.sku_bins[sku].add(dst_code)
+
+    def plan_pick_route(self, requests: Sequence[Tuple[str, int]]) -> List[Tuple[str, str, int]]:
+        """Greedy nearest-neighbor pick walk starting from the packing station."""
+        picks: List[Tuple[BinLocation, str, int]] = []
+        with self._lock:
+            for sku, needed in requests:
+                rem = needed
+                codes = sorted(self.sku_bins.get(sku, ()))
+                for code in codes:
+                    if rem <= 0:
+                        break
+                    slot = self.slots[code]
+                    take = min(rem, slot.quantity)
+                    if take > 0:
+                        picks.append((slot.location, sku, take))
+                        rem -= take
+                if rem > 0:
+                    raise OutOfStock(f"physical bins short {rem} units of {sku}")
+
+        ordered: List[Tuple[str, str, int]] = []
+        current = self.packing_station
+        pending = list(picks)
+        while pending:
+            best_idx = min(range(len(pending)), key=lambda i: current.distance_to(pending[i][0]))
+            loc, sku, take = pending.pop(best_idx)
+            ordered.append((loc.code, sku, take))
+            current = loc
+        return ordered
+
+    def utilization_by_zone(self) -> Dict[str, float]:
+        totals: Dict[str, List[int]] = defaultdict(lambda: [0, 0])
+        with self._lock:
+            for slot in self.slots.values():
+                totals[slot.location.zone][0] += slot.quantity
+                totals[slot.location.zone][1] += slot.capacity
+        return {
+            zone: round(used / cap, 4) if cap > 0 else 0.0
+            for zone, (used, cap) in sorted(totals.items())
+        }
+
+
+@dataclass(frozen=True)
+class RateTier:
+    carrier: str
+    zone: str
+    max_grams: int
+    base_price: float
+    per_kg_price: float
+    transit_days: int
+    tracked: bool = True
+
+
+class CarrierRateTable:
+    """Computes shipping quotes across weight brackets and service zones."""
+
+    def __init__(self, tiers: Iterable[RateTier] = ()):
+        self.tiers: List[RateTier] = list(tiers)
+
+    def add_tier(self, tier: RateTier) -> None:
+        self.tiers.append(tier)
+
+    def quote(self, weight_grams: int, zone: str, require_tracking: bool = True) -> List[Tuple[str, float, int]]:
+        if weight_grams <= 0:
+            raise ValueError("weight_grams must be positive")
+        quotes: List[Tuple[str, float, int]] = []
+        kg = math.ceil(weight_grams / 1000.0)
+        for tier in self.tiers:
+            if tier.zone != zone or weight_grams > tier.max_grams:
+                continue
+            if require_tracking and not tier.tracked:
+                continue
+            price = round(tier.base_price + tier.per_kg_price * kg, 2)
+            quotes.append((tier.carrier, price, tier.transit_days))
+        quotes.sort(key=lambda q: (q[1], q[2], q[0]))
+        return quotes
+
+    def cheapest(self, weight_grams: int, zone: str, max_days: Optional[int] = None) -> Tuple[str, float, int]:
+        candidates = self.quote(weight_grams, zone)
+        if max_days is not None:
+            candidates = [c for c in candidates if c[2] <= max_days]
+        if not candidates:
+            raise ShipmentError(f"no carrier available for {weight_grams}g to {zone}")
+        return candidates[0]
+
+
+@dataclass
+class ShipmentEvent:
+    timestamp: float
+    status: str
+    location: str
+    note: str = ""
+
+
+@dataclass
+class Shipment:
+    shipment_id: str
+    order_id: str
+    carrier: str
+    tracking_number: str
+    weight_grams: int
+    cost: float
+    events: List[ShipmentEvent] = field(default_factory=list)
+
+    @property
+    def latest_status(self) -> str:
+        return self.events[-1].status if self.events else "label_created"
+
+
+class ShipmentTracker:
+    """Creates shipping labels, records scan events, and flags stalled parcels."""
+
+    def __init__(self, rate_table: CarrierRateTable, clock: Callable[[], float] = time.time):
+        self.rate_table = rate_table
+        self.clock = clock
+        self.shipments: Dict[str, Shipment] = {}
+        self.by_order: Dict[str, str] = {}
+        self._seq = 0
+        self._lock = threading.Lock()
+
+    def create_shipment(self, order: Order, inventory: Inventory, max_days: Optional[int] = None) -> Shipment:
+        weight = 0
+        for line in order.lines:
+            item = inventory.items.get(line.sku)
+            grams = item.weight_grams if item is not None else 250
+            weight += grams * line.qty
+        weight = max(weight, 100)
+        carrier, cost, _ = self.rate_table.cheapest(weight, order.destination_zone, max_days=max_days)
+        with self._lock:
+            self._seq += 1
+            sid = f"shp-{self._seq:07d}"
+            tracking = f"{carrier[:3].upper()}{self._seq:09d}"
+            shipment = Shipment(
+                shipment_id=sid,
+                order_id=order.order_id,
+                carrier=carrier,
+                tracking_number=tracking,
+                weight_grams=weight,
+                cost=cost,
+                events=[ShipmentEvent(self.clock(), "label_created", "warehouse")],
+            )
+            self.shipments[sid] = shipment
+            self.by_order[order.order_id] = sid
+            return shipment
+
+    def record_scan(self, shipment_id: str, status: str, location: str, note: str = "") -> ShipmentEvent:
+        with self._lock:
+            shipment = self.shipments.get(shipment_id)
+            if shipment is None:
+                raise ShipmentError(f"unknown shipment {shipment_id}")
+            ev = ShipmentEvent(self.clock(), status, location, note)
+            shipment.events.append(ev)
+            return ev
+
+    def stalled_shipments(self, max_age_seconds: float = 86400.0) -> List[Shipment]:
+        now = self.clock()
+        stalled: List[Shipment] = []
+        with self._lock:
+            for shipment in self.shipments.values():
+                if shipment.latest_status in ("delivered", "returned"):
+                    continue
+                last_ts = shipment.events[-1].timestamp if shipment.events else 0.0
+                if now - last_ts >= max_age_seconds:
+                    stalled.append(shipment)
+        stalled.sort(key=lambda s: s.events[-1].timestamp if s.events else 0.0)
+        return stalled
+
+
+@dataclass(frozen=True)
+class AuditEntry:
+    seq: int
+    timestamp: float
+    actor: str
+    action: str
+    target: str
+    payload: Dict[str, Any]
+    prev_hash: str
+    entry_hash: str
+
+
+class AuditLog:
+    """Append-only hash-chained audit trail for stock and order mutations."""
+
+    def __init__(self, max_entries: int = 10000, clock: Callable[[], float] = time.time):
+        self.max_entries = max_entries
+        self.clock = clock
+        self._entries: deque = deque(maxlen=max_entries)
+        self._seq = 0
+        self._last_hash = "0" * 64
+        self._lock = threading.Lock()
+
+    def _compute_hash(self, seq: int, ts: float, actor: str, action: str,
+                      target: str, payload: Dict[str, Any], prev_hash: str) -> str:
+        body = json.dumps(
+            {
+                "seq": seq,
+                "ts": round(ts, 6),
+                "actor": actor,
+                "action": action,
+                "target": target,
+                "payload": payload,
+                "prev": prev_hash,
+            },
+            sort_keys=True,
+            separators=(",", ":"),
+        ).encode("utf-8")
+        return hashlib.sha256(body).hexdigest()
+
+    def append(self, actor: str, action: str, target: str, payload: Optional[Dict[str, Any]] = None) -> AuditEntry:
+        data = dict(payload or {})
+        with self._lock:
+            self._seq += 1
+            ts = self.clock()
+            digest = self._compute_hash(self._seq, ts, actor, action, target, data, self._last_hash)
+            entry = AuditEntry(
+                seq=self._seq,
+                timestamp=ts,
+                actor=actor,
+                action=action,
+                target=target,
+                payload=data,
+                prev_hash=self._last_hash,
+                entry_hash=digest,
+            )
+            self._entries.append(entry)
+            self._last_hash = digest
+            return entry
+
+    def verify_chain(self) -> bool:
+        with self._lock:
+            entries = list(self._entries)
+        if not entries:
+            return True
+        for idx, entry in enumerate(entries):
+            if idx > 0 and entry.prev_hash != entries[idx - 1].entry_hash:
+                return False
+            expected = self._compute_hash(
+                entry.seq, entry.timestamp, entry.actor, entry.action,
+                entry.target, entry.payload, entry.prev_hash,
+            )
+            if not hmac.compare_digest(expected, entry.entry_hash):
+                return False
+        return True
+
+    def query(self, target: Optional[str] = None, action: Optional[str] = None, limit: int = 100) -> List[AuditEntry]:
+        with self._lock:
+            out = []
+            for entry in reversed(self._entries):
+                if target is not None and entry.target != target:
+                    continue
+                if action is not None and entry.action != action:
+                    continue
+                out.append(entry)
+                if len(out) >= limit:
+                    break
+            return out
+
+
+```
+
+Orders oversell stock under load and some reservations never expire. Fix the bugs. Reply with the complete corrected `Reservation` and `Inventory` classes in one Python code block, nothing else.

@@ -1,10 +1,11 @@
 #!/bin/bash
 # [ABL=1] make-model.sh SRC: the model on a RAM disk, from Unsloth's files. Run scripts/build-cuda.sh first.
-#   SRC: UD-Q8_K_XL's nine shards and dspark-DeepSeek-V4.1-Flash-1214-Q8_0.gguf of unsloth/DeepSeek-V4.1-Flash-1214-GGUF, in one directory:
-#     hf download unsloth/DeepSeek-V4.1-Flash-1214-GGUF --include 'UD-Q8_K_XL/*' 'dspark-*Q8_0.gguf' --local-dir dl && mv dl/UD-Q8_K_XL/* dl/
+#   SRC: UD-Q8_K_XL's nine shards, dspark-DeepSeek-V4.1-Flash-1214-Q8_0.gguf and mmproj-BF16.gguf of unsloth/DeepSeek-V4.1-Flash-1214-GGUF, in one directory:
+#     hf download unsloth/DeepSeek-V4.1-Flash-1214-GGUF --include 'UD-Q8_K_XL/*' 'dspark-*Q8_0.gguf' mmproj-BF16.gguf --local-dir dl && mv dl/UD-Q8_K_XL/* dl/
 # - Shards 2-7, the experts: repacked losslessly, 4% fewer bytes to read. Each is decoded again and compared with its input.
 # - Shard 9, the BF16 dense weights: Q6_K, with mainline llama.cpp's quantiser (ML; cloned and built if missing).
 # - The draft (DSpark): dense weights in Q6_K, and three keys ik_llama.cpp asks for.
+# - The image encoder (mmproj): as it is; r820d only.
 # - ABL=1: also the abliterated model, in dq6k-abl. It differs in shard 9 only: the refusal edit published in
 #   D-Voss/deepseek-v4.1-flash-1214-abliterated-ara (MIT), on 62 dense matrices before they become Q6_K. Needs python3-numpy.
 # It takes ~475 GiB of a 560 GiB RAM disk, which is empty again after a reboot.
@@ -23,7 +24,7 @@ if [ "$D" = /mnt/models ] && ! mountpoint -q $D; then
     sudo mkdir -p $D
     sudo mount -t tmpfs -o size=560G,mpol=interleave,huge=never,uid=$(id -u),gid=$(id -g),mode=0755 tmpfs $D
 fi
-mkdir -p $D/dq6k $D/dspark
+mkdir -p $D/dq6k $D/dspark $D/vision
 
 if [ ! -e $MLB/libggml-base.so ]; then
     if [ ! -d $ML ]; then
@@ -54,6 +55,8 @@ if [ ! -e $D/dspark/dspark-1214-ik-q6k.gguf ]; then
     mv $D/dspark/.part $D/dspark/dspark-1214-ik-q6k.gguf
     rm $D/dspark/.keys
 fi
+
+[ -e $D/vision/mmproj-BF16.gguf ] || [ ! -e "$SRC"/mmproj-BF16.gguf ] || cp "$SRC"/mmproj-BF16.gguf $D/vision/
 
 if [ -n "$ABL" ] && [ ! -e $D/dq6k-abl/$N-00009-of-00009.gguf ]; then
     HF=https://huggingface.co/D-Voss/deepseek-v4.1-flash-1214-abliterated-ara/resolve/main/repro
