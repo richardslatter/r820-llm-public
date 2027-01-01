@@ -105,6 +105,7 @@ KNOWN = {  # differences on purpose: case -> why
     "err_resp_prev": "names this server", "tmpl_effort": "OpenAI's reasoning_effort is passed to the template", "gen_msg": "chat_template_kwargs works for this API too", "gen_msg_tool": "the same", "gen_msg_tool_stream": "the same", "gen_chat_progress": "return_progress works", "gen_comp_fields": "the stop string leak",
     "gen_json": "json_object is enforced; the old server did not",
     "gen_resp_stream": "one order of fields in message items",
+    "tmpl_json_schema": "the model is shown the format it has to keep", "gen_resp": "says why an answer is incomplete", "gen_resp_tool": "the same", "gen_resp_tool_stream": "the same",
     "err_tools_obj": "wording", "err_tool_noname": "wording", "err_tools_type": "wording",
     "gen_comp_zero": "stop string of an earlier request leaked into this one", "gen_comp_opts": "the same leak", "gen_comp_array": "stop strings leaked, and the prompt shown was an earlier one"}
 def same(a, b, path=""):
@@ -148,6 +149,7 @@ def part_shapes():
         if path == M and isinstance(got[2], (dict, list)): # this API names the requested model now
             for e in [got[2]] if isinstance(got[2], dict) else [e[1].get("message", {}) for e in got[2]]:
                 if "model" in e: e["model"] = "deepseek-v4.1-flash-1214"
+        if ref[0] == 500 and got[0] == 400: got = (500, got[1], {**got[2], "error": {**got[2]["error"], "code": 500, "type": "server_error"}})  # a bad request is the client's fault here
         d = [f"status {got[0]} instead of {ref[0]}"] * (got[0] != ref[0])
         for k in set(ref[1]) | set(got[1]):
             a, b = ref[1].get(k), got[1].get(k)
@@ -340,7 +342,7 @@ def part_queue():
         with lock: order.append((i, r))
     slow = threading.Thread(target=go, args=("slow", {"prompt": script(reply="a b c d e f g h i j", delay=100)})); slow.start(); time.sleep(0.3)
     check(s.js("/health") == {"status": "no slot available", "slots_idle": 0, "slots_processing": 1} and s.get("/health?fail_on_no_slot=1")[0] == 503, "busy")
-    t = time.time(); check(s.post(C, b"{nope")[0] == 500 and s.post(K, {})[0] == 400 and s.get("/nope")[0] == 404 and time.time() - t < 0.3 * SLOW, "errors do not wait")
+    t = time.time(); check(s.post(C, b"{nope")[0] == 400 and s.post(K, {})[0] == 400 and s.get("/nope")[0] == 404 and time.time() - t < 0.3 * SLOW, "errors do not wait")
     sl = s.js("/slots")[0]; check(sl["state"] == 1 and 0 < sl["next_token"]["n_decoded"] < 10 and "MOCK" in sl["prompt"], "slot while busy", sl["next_token"])
     ts = []
     for i in range(12): ts.append(threading.Thread(target=go, args=(i, {"prompt": script(reply=f"n{i}", delay=5)}))); ts[-1].start(); time.sleep(0.03)
@@ -422,11 +424,11 @@ def part_http():
         ("no colon", H.replace(b"Host: x", b"Host"), 400), ("folded header", H.replace(b"Host: x", b"Host: x\r\n y"), 400), ("nul in header", H.replace(b"Host: x", b"Host: \0"), 400), ("bare newline in header", H.replace(b"Host: x", b"Host: a\nb: c"), 400), ("two spaces", H.replace(b" /health", b"  /health"), 400),
         ("huge header", H.replace(b"Host: x", b"Host: " + b"a" * 70000), 431), ("many headers", H.replace(b"Host: x", b"\r\n".join(b"a: b" for _ in range(300))), 400), ("endless header", b"GET / HTTP/1.1\r\nA: " + b"a" * 200000, 431),
         ("length", post(b"Content-Length: 19\r\n", T), 200), ("same length twice", post(b"Content-Length: 19\r\nContent-Length: 19\r\n", T), 200), ("two lengths", post(b"Content-Length: 19\r\nContent-Length: 18\r\n", T), 400), ("negative length", post(b"Content-Length: -1\r\n", T), 400), ("length list", post(b"Content-Length: 19, 19\r\n", T), 400),
-        ("huge length", post(b"Content-Length: 99999999999999999999999\r\n", b""), 413), ("300 MB", post(b"Content-Length: 300000000\r\n", b"x" * 100000), 413), ("no length", post(b"", b""), 500),
+        ("huge length", post(b"Content-Length: 99999999999999999999999\r\n", b""), 413), ("300 MB", post(b"Content-Length: 300000000\r\n", b"x" * 100000), 413), ("no length", post(b"", b""), 400),
         ("chunked", post(b"Transfer-Encoding: chunked\r\n", b"5\r\n{\"con\r\nE;ext=1\r\ntent\":\"Hello\"}\r\n0\r\nTrailer: x\r\n\r\n"), 200), ("chunked, capital", post(b"Transfer-Encoding: Chunked\r\n", b"13\r\n" + T + b"\r\n0\r\n\r\n"), 200), ("chunked and length", post(b"Transfer-Encoding: chunked\r\nContent-Length: 5\r\n", b"13\r\n" + T + b"\r\n0\r\n\r\n"), 400),
         ("bad chunk size", post(b"Transfer-Encoding: chunked\r\n", b"xyz\r\n"), 400), ("bad chunk end", post(b"Transfer-Encoding: chunked\r\n", b"3\r\nabcdef"), 400), ("chunk too big", post(b"Transfer-Encoding: chunked\r\n", b"fffffffffffffffff\r\n"), 413), ("empty chunk size", post(b"Transfer-Encoding: chunked\r\n", b"\r\n"), 400), ("endless chunk line", post(b"Transfer-Encoding: chunked\r\n", b"1" + b";" * 9000), 400),
         ("gzip encoding", post(b"Transfer-Encoding: gzip, chunked\r\n", b""), 501), ("other expectation", post(b"Expect: tea\r\nContent-Length: 3\r\n", b""), 417)):
-        r = s.raw(data); check(status(r) == want, name, r[:200]); check(want < 400 or b"Connection: close" in r or want == 500, name + " closes", r[:200])
+        r = s.raw(data); check(status(r) == want, name, r[:200]); check(want < 400 or b"Connection: close" in r or name == "no length", name + " closes", r[:200])
     # delivered byte by byte
     for data in (post(b"Content-Length: 19\r\n", T), post(b"Transfer-Encoding: chunked\r\n", b"5\r\n{\"con\r\nE\r\ntent\":\"Hello\"}\r\n0\r\nA: b\r\n\r\n")):
         c = s.conn(); c.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
@@ -449,7 +451,7 @@ def part_http():
     # HEAD, OPTIONS, CORS
     r = s.raw(message("HEAD", "/health", None, {"Connection": "close"})); check(ok(r) and r.endswith(b"\r\n\r\n") and b"Content-Length: 51" in r, "head", r)
     st, h, b = s.req("OPTIONS", C, None, {"Origin": "http://a.b"}); check(st == 200 and h["access-control-allow-origin"] == "http://a.b" and h["access-control-allow-headers"] == "*" and b == b"", "options", h)
-    st, h, b = s.post(C, b"x", headers={"Origin": "http://a.b"}); check(st == 500 and h["access-control-allow-origin"] == "http://a.b", "cors on errors", h)
+    st, h, b = s.post(C, b"x", headers={"Origin": "http://a.b"}); check(st == 400 and h["access-control-allow-origin"] == "http://a.b", "cors on errors", h)
     # large bodies, whole and chunked
     big = json.dumps({"content": "word " * 1000000}).encode(); t = time.time(); r = s.raw(post(b"Content-Length: %d\r\n" % len(big), big), 120); check(ok(r) and r.count(b",") > 900000, "5 MB", len(r)); t = time.time() - t
     ch = b"".join(b"%x\r\n" % len(x) + x + b"\r\n" for x in (big[i:i + 7777] for i in range(0, len(big), 7777))) + b"0\r\n\r\n"; r2 = s.raw(post(b"Transfer-Encoding: chunked\r\n", ch), 120); check(split(r)[2] == split(r2)[2], "5 MB in chunks")
@@ -476,6 +478,39 @@ def part_http():
 
 # ---------------------------------------------------------------- the rest
 
+def part_guard(): # what one request may not do
+    os.environ["ORIGINS"] = ""; s = Server(); del os.environ["ORIGINS"]
+    st, h, b = s.get("/slots/list", headers={"Origin": "https://evil.example"}); check(st == 403 and "access-control-allow-origin" not in h, "a page of another site", st)
+    check(s.post("/slots/0?action=erase", {}, headers={"Origin": "https://evil.example"})[0] == 403 and s.get("/health")[0] == 200, "nor erase")
+    st, h, b = s.get("/health", headers={"Origin": "http://x"}); check(st == 200, "the server's own page", st); s.stop(); s = Server()
+    t = time.time(); r = s.post(C, {"messages": user("x"), "response_format": {"type": "json_schema", "json_schema": {"name": "a", "schema": {"allOf": [{"$ref": "#"}, {"$ref": "#"}]}}}}); check(r[0] == 400 and time.time() - t < 2, "a schema that is only itself", r[0], time.time() - t)
+    node = {"type": "object", "properties": {"v": {"type": "integer"}, "next": {"description": "the next one", "allOf": [{"$ref": "#/$defs/N"}]}}, "required": ["v"]}
+    r = s.post(K, {"prompt": script(reply='{"v": 1, "next": {"v": 2}}'), "json_schema": {"$defs": {"N": node}, "$ref": "#/$defs/N"}}); check(r[0] == 200 and json.loads(json.loads(r[2])["content"]) == {"v": 1, "next": {"v": 2}}, "a list as pydantic writes it", r[0], r[2][:200])
+    tool = [{"type": "function", "function": {"name": "f", "parameters": {"type": "object", "properties": {"m": {"type": "string", "enum": ["fast", "slow"]}}, "required": ["m"]}}}]
+    said = "<｜DSML｜ calls>\n<｜DSML｜ invoke name=\"f\">\n<｜DSML｜ parameter name=\"m\" string=\"true\">%s</｜DSML｜ parameter>\n</｜DSML｜ invoke>\n</｜DSML｜ calls>"
+    for word, same in (("slow", True), ("zzz", False)):
+        r = s.post(C, {"messages": user(script(reply=said % word)), "tools": tool, "tool_choice": "required", "max_tokens": 80, "chat_template_kwargs": {"enable_thinking": False}}); a = [json.loads(c["function"]["arguments"]).get("m") for c in json.loads(r[2])["choices"][0]["message"].get("tool_calls") or []] if r[0] == 200 else r[2][:200]
+        check((a == [word]) if same else all(x in ("fast", "slow") for x in a), "a tool's listed values: " + word, a)
+    t = time.time(); s.post(K, b'{"prompt": "x", "n_predict": 1, "metadata": {' + b",".join(b'"k%d": 1' % i for i in range(200000)) + b"}}"); check(time.time() - t < 3, "many keys", time.time() - t); s.stop()
+
+
+def part_side(): # several chats at the same time
+    os.environ["CHATS"] = "4"; s = Server(); del os.environ["CHATS"]
+    out = [None] * 6; t0 = time.time()
+    def one(i): out[i] = (s.js(K, {"prompt": script(reply="answer %d " % i * 20, delay=20), "cache_prompt": False}), time.time() - t0)
+    th = [threading.Thread(target=one, args=(i,)) for i in range(6)]; [t.start() for t in th]; time.sleep(0.5)
+    h = s.js("/health"); check(h == {"status": "no slot available", "slots_idle": 0, "slots_processing": 4}, "four at once", h)
+    sl = s.js("/slots"); check([x["id"] for x in sl] == [0, 1, 2, 3] and all(x["state"] == 1 for x in sl) and len({x["id_task"] for x in sl}) == 4, "a slot each")
+    check("requests_deferred 2" in s.get("/metrics")[2].decode() and "requests_processing 4" in s.get("/metrics")[2].decode(), "two wait"); [t.join() for t in th]
+    check(all(out[i][0]["content"] == "answer %d " % i * 20 for i in range(6)), "nobody gets another's text", [x[0]["content"][:20] for x in out])
+    r = [None] * 2 # one fails, one goes on
+    def two(i): r[i] = s.post(K, {"prompt": script(reply="fine " * 20, delay=20, **({"throw": "broken", "throw_at": 5} if i else {}))})
+    th = [threading.Thread(target=two, args=(i,)) for i in range(2)]; [t.start() for t in th]; [t.join() for t in th]
+    check(r[0][0] == 200 and r[1][0] >= 400, "an error stays with its request", r[0][0], r[1][0])
+    c = s.conn(); c.sendall(message("POST", K, {"prompt": script(reply="long " * 400, delay=20), "stream": True})); time.sleep(0.4); a = s.js(K, {"prompt": script(reply="beside")}); check(a["content"] == "beside", "beside a long one"); c.close(); time.sleep(0.5)
+    check(s.js("/health")["slots_processing"] == 0, "the one that left is dropped"); s.stop()
+
+
 def part_slots():
     d = tempfile.mkdtemp(); s = Server(slots=d); P = "/slots/0?action="
     s.js(K, {"prompt": "one two three four " + script(reply="ok")}); held = s.js("/slots/list")[0]
@@ -485,7 +520,7 @@ def part_slots():
     w = s.js(K, {"prompt": "one two three four " + script(reply="ok")}); check(w["timings"]["prompt_n"] == 1, "restored conversation is reused", w["timings"])
     for name in ("../x", "a/b", "", "a\\b", "..", "x\n", "a" * 300, " a", "a."): check(s.post(P + "save", {"filename": name})[0] == 400, "filename", name)
     for path, want in ((P + "zap", 400), ("/slots/x?action=save", 400), ("/slots/7?action=erase", 400), ("/slots/0", 400)): check(s.post(path, {"filename": "a"})[0] == want, path)
-    check(s.post(P + "restore", {"filename": "none"})[0] == 400 and s.post(P + "save", {})[0] == 500 and os.listdir(d) == ["a.bin"], "failures", os.listdir(d))
+    check(s.post(P + "restore", {"filename": "none"})[0] == 400 and s.post(P + "save", {})[0] == 400 and os.listdir(d) == ["a.bin"], "failures", os.listdir(d))
     s.stop()
     s = Server(); check(s.post(P + "save", {"filename": "a"})[0] == 501 and s.post(P + "erase", {})[0] == 200, "without a directory"); s.stop()
 

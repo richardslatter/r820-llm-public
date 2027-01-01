@@ -9,10 +9,12 @@
 namespace rx {
 
 struct ServerConfig {
+    int  chats = N_CHATS;                // that run side by side, 1 .. N_CHATS
     std::string host = "127.0.0.1";
     int         port = 8080;             // 0: any free one
     std::string alias = "deepseek-v4.1-flash-1214";
     std::string api_key;                 // empty: open; several separated by commas
+    std::string origins;                 // sites whose pages may use the server, separated by commas; *: all
     std::string model_path;
     int         n_ctx = 0;               // 0: the session's
     Sampling    sampling;                // what a request that names nothing gets

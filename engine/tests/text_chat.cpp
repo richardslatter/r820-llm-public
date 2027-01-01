@@ -39,6 +39,18 @@ static bool same_but_numbers(const std::string & got, const std::string & want) 
     return i == got.size() && j == want.size();
 }
 
+// what the model's own encoder does and the old engine did not: it shows the response format, and sets parts of a text apart with an empty line
+static std::string loose(std::string s) {
+    if (const size_t k = s.find("\n\n## Response Format:"); k != s.npos) {
+        size_t e = s.find("reply:\n", k) + 7; int open = 0; bool in = false;
+        do { const char c = s[e++]; if (in) { if (c == '\\') ++e; else if (c == '"') in = false; } else if (c == '"') in = true; else open += (c == '{') - (c == '}'); } while (open > 0);
+        s.erase(k, e - k);
+    }
+    for (size_t k; (k = s.find("<｜System｜>")) != s.npos;) s.erase(k, strlen("<｜System｜>")); // there may be a turn just for it
+    std::erase(s, '\n');
+    return s;
+}
+
 static void prompts(const std::string & file) {
     std::ifstream f(file);
     if (!f) { std::cout << file << ": missing\n"; return; }
@@ -49,6 +61,7 @@ static void prompts(const std::string & file) {
         const Json & b = c.at("body");
         const std::string name = c.at("name").as_str();
         if (b.has("grammar") || b.has("json_schema") || b.has("reasoning_format") || b.has("n")) { ++skipped; continue; } // not the template's
+        if (const std::string w = name.substr(0, name.find("args")); w == "tc_str" || w == "tc_arr" || w == "tc_num" || w == "tc_null") { ++skipped; continue; } // arguments that are no object stay as sent, quotes and all, as in the model's own encoder
         const bool fine = c.at("code").as_int() == 200;
         if (!fine && !c.at("res").is_obj()) { ++skipped; continue; }
         std::string got, err; bool open = false;
@@ -61,7 +74,7 @@ static void prompts(const std::string & file) {
             if (err.empty() && got == want && open == want_open) { ++ok; continue; }
             // integers above 2^63 wrap in the old engine
             for (size_t k; (k = want.find("-6101065172474983726")) != want.npos;) want.replace(k, 20, "1.23457e+19");
-            if (err.empty() && same_but_numbers(got, want) && open == want_open) { ++big; continue; }
+            if (err.empty() && open == want_open && (same_but_numbers(got, want) || same_but_numbers(loose(got), loose(want)))) { ++big; continue; }
             ++bad;
             size_t i = 0; while (i < got.size() && i < want.size() && got[i] == want[i]) ++i;
             const size_t a = i > 40 ? i - 40 : 0;
@@ -72,12 +85,13 @@ static void prompts(const std::string & file) {
             const std::string want = plain_error(c.at("res").at("error").at("message").as_str());
             if (err.empty() && want.find("must be string, but is null") != want.npos) { --en; continue; } // SDKs send null for what they leave out
             if (err.empty() && want.find("image input is not supported") != want.npos) { --en; continue; } // that server had no encoder
+            if (err.empty() && (want.find("must be a dict, not a JSON string") != want.npos || want.find("Failed to parse tool call arguments") != want.npos || want.find("deepseek_image") != want.npos)) { --en; continue; } // broken arguments are shown as they are, a marker in a text is text
             if (err.empty()) { ++bad; std::cout << name << ": no error, ref: " << want << "\n"; continue; }
             ++eok;
             if (err == want) ++etext; else if (verbose) std::cout << name << " error text: " << err << "\n   ref: " << want << "\n";
         }
     }
-    std::cout << file << ": prompts " << ok << "/" << n << " equal (" << big << " differ in how a number is printed only), errors " << eok << "/" << en << " raised, " << etext << " with the same text, " << skipped << " skipped\n";
+    std::cout << file << ": prompts " << ok << "/" << n << " equal (" << big << " differ in how a number is printed or where the model's own encoder does), errors " << eok << "/" << en << " raised, " << etext << " with the same text, " << skipped << " skipped\n";
 }
 
 struct Out { std::string reasoning, content; std::vector<ToolCall> calls; };

@@ -8,6 +8,8 @@
 using namespace rx;
 using Clock = std::chrono::steady_clock;
 static std::string unhex(const std::string & h) { std::string s; for (size_t i = 0; i + 1 < h.size(); i += 2) s += (char) std::stoi(h.substr(i, 2), nullptr, 16); return s; }
+// the old engine took these for special tokens in plain text too
+static bool marker(const std::string & s) { for (const char * m : {"<think>", "</think>", "｜DSML｜", "<dsml:", "</dsml:"}) if (s.find(m) != s.npos) return true; return false; }
 static double ms(Clock::time_point a) { return std::chrono::duration<double, std::milli>(Clock::now() - a).count(); }
 
 int main(int argc, char ** argv) {
@@ -23,6 +25,7 @@ int main(int argc, char ** argv) {
         while (std::getline(f, line)) {
             const Json r = Json::parse(line);
             const std::string & s = r.at("s").as_str();
+            if (!special && marker(s)) continue;
             if (all.size() < 20000000) all += s;
             t0 = Clock::now();
             const auto v = tok->encode(s, special);
@@ -50,6 +53,7 @@ int main(int argc, char ** argv) {
         while (std::getline(f, line)) {
             const Json r = Json::parse(line);
             const std::string s = unhex(r.at("b").as_str());
+            if (!r.at("sp").as_bool() && marker(s)) continue;
             Json v = Json::array(); for (int32_t t : tok->encode(s, r.at("sp").as_bool())) v.push(t);
             const bool same = v == r.at("t");
             ++n; ok += same;

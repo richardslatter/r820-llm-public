@@ -22,7 +22,7 @@ struct PromptOpts {
     int  waves = 2;             // batches in flight
     int  batch = MAX_BATCH;     // tokens of one, most
     int  pair_from = 280;       // prompts of at least this many tokens are cut in two
-    int  least = 48;            // shorter ones are quicker in decode steps
+    int  least = 40;            // shorter ones are quicker in decode steps
     int  slots = 512;           // experts on the card, most
     float worth = 12;           // tokens an expert should expect to be sent ahead
     int  prof = 0;              // 1: prints where the time went, 2: by kind of work on the card too
@@ -38,7 +38,13 @@ public:
     // alive, on the caller's thread once a batch and layer: false leaves at once, wherever the read is. read() then returns
     // false and broken() is true: the windows are in no usable state, a snapshot has to be restored before anything else
     bool read(const int32_t * tok, int n, const std::function<bool(int done)> & progress, const std::function<bool()> & alive = {});
+    // Several chats' prompts in one pair of waves, all layers for all tokens: for short ones. At most MANY_EACH tokens of a chat, MANY_ALL
+    // together, no pictures. Everyone's draft can go on from it. After an exception the engine holds what it held before
+    static constexpr int MANY_EACH = REPLAY, MANY_ALL = 2 * P_WAVE - (N_LANE - 1) * WIN;
+    // alive: asked once a batch and layer; false leaves, and nothing was read
+    bool read_many(Reading * q, int n, const std::function<bool()> & alive = {});
     bool broken() const { return broken_; }
+    std::function<bool()> pause; bool paused() const { return paused_; } // see reader.h
     const Vision * vision = nullptr; const std::vector<PictureAt> * pictures = nullptr; // the encoder; where the prompt has pictures (the ids of a read may be negative there only)
     const float * logits() const { return logits_.data(); }     // of the last token
     int  features(float * out, int max) const;                  // last min(n, max) tokens' [3][E]
@@ -54,7 +60,7 @@ private:
     static constexpr int NC = 4, RING = 4; // copying threads, the same number on every node; pinned pieces of each
     static constexpr size_t PIECE = (size_t) 2608 * (FF / N_NODE), PIECE_D = (size_t) 1184 * (E / N_NODE);
     struct Fill { int l = 0, e = 0, slot = 0, mark = 0; std::atomic<int> state{0}, left{0}; }; // state 0 waiting, 1 started, 2 dropped, 3 on its way; left: quarters to go
-    struct Store { int mark = 0, kind = 0, at = 0, n = 0, base = 0; const int16_t * src = nullptr; const float * d = nullptr; std::atomic<int> left{0}; }; // kind 0: window of layer `at`, 1: rows of stream `at`, 2: its keys
+    struct Store { Lane * a = nullptr; int mark = 0, kind = 0, at = 0, n = 0, base = 0; const int16_t * src = nullptr; const float * d = nullptr; std::atomic<int> left{0}; }; // kind 0: window of layer `at`, 1: rows of stream `at`, 2: its keys
     struct Job;
     struct Wave { PWaveIn in{}; std::unique_ptr<Job> job; bool cpu = false; int m0 = -1, m1 = -1; char * x = nullptr; float * y = nullptr, * wts = nullptr; int * ids = nullptr, * ptok[2] = {}; float * pwt[2] = {}; int * acts[2] = {}; uint16_t * emb = nullptr; };
     struct Step { int l, n; };                  // a layer of a pair of waves, its tokens
@@ -64,6 +70,10 @@ private:
     const uint16_t * row(int pos) const;        // what the token at pos starts from
     const uint8_t * pics(const PWaveIn & in) const { return any_pic_ ? pic_ + (in.p0 - pair_) : nullptr; }
     void drive(const int32_t * tok, int n, const std::function<bool(int)> & progress);
+    struct Chat { Lane * a; const int32_t * tok; int P, n, wave; PSeg s; };
+    void drive_many(Chat * c, int n);
+    std::string crew(const std::function<void()> & f); // f on thread 0, the others at its service; what went wrong
+    void gather(Wave & w, int x, const uint16_t * emb, const std::vector<int32_t> & hist, int pos);
     void worker(int t);
     void copier(int t);
     void layer(const Step & s, int k, bool started, bool ends);
@@ -81,22 +91,24 @@ private:
     void finish(Job & j);
     void finish_cpu(Wave & w);
     void parallel(int n, const std::function<void(int)> & f);
-    void store(int kind, int at, int base, int n, const int16_t * src, const float * d);
+    void store(Lane & a, int kind, int at, int base, int n, const int16_t * src, const float * d);
     void flush_stores();
     void upgate(Job & j, int nd, int i, char * tmp);
     void down(Job & j, int nd, int i, char * tmp);
-    void head();
+    void head(const float * R, float * out);
     void pin_rows(int n);
     void keep_pend(int end, int n);
     double gpu_cost(int c) const; double cpu_cost(int c) const;
 
     Engine & e_; PromptOpts o_; PGpu * g_ = nullptr;
+    Mat head_rest_{};
     char * att_[N_LAYER] = {}, * ffn_[N_LAYER] = {}, * eng_[2] = {};
     std::vector<uint8_t> packed_;               // [layer][expert]
     std::vector<float> stat_;                   // [layer][expert]: share of the tokens that use it
     std::vector<float> logits_, feats_; int n_feat_ = 0;
     // expert slots: two halves, one for each of two steps in a row
     static constexpr int NQ = 4096, SPARE = 24; struct Queue { std::unique_ptr<Fill[]> q; std::atomic<unsigned> head{0}; } fq_[2]; // 0: goes first, for the layer at hand; 1: the next layers'
+    std::atomic<unsigned> fcur_[NC][2] = {};
     void ask(int queue, int half, int l, int e, int slot, int mark);
     int slots_ = 0, spare_[2] = {}, mark_[2] = {}; Fill * have_[2][N_EXP] = {}; double t_step_ = 0, t_last_ = 0; int n_step_ = 0; // spare slots of a half in use; when its slots became free
     char * ring_[NC] = {};
@@ -114,7 +126,8 @@ private:
     int base_ = 0, end_ = 0, last_kv_ = 0, sg_n_ = 0; // base_: tokens before the read
     double d_tok_ = 0.08, d_tail_ = 0.12, corr_ = 0, t_cpu_end_ = 0;
     struct Left {};                             // thrown when the caller has gone
-    const std::function<bool()> * alive_ = nullptr; bool broken_ = false; int whole_at_ = 0; // up to where the engine was consistent last
+    struct Pause {};                            // .. when the read makes a break
+    const std::function<bool()> * alive_ = nullptr; bool broken_ = false, paused_ = false; int whole_at_ = 0; // up to where the engine was consistent last
     uint8_t * pic_ = nullptr; bool any_pic_ = false; // tokens of the waves in flight that belong to a picture
     int nctx_ = 0, n_ready_ = 0, n_late_ = 0; double t_read_ = 0, t_plan_ = 0;
     std::atomic<double> fill_ms_{3.0};          // an expert's way to the card, measured

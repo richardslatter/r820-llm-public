@@ -100,6 +100,10 @@ Prompt::Prompt(Engine & e, const PromptOpts & o) : e_(e), o_(o) {
             const LayerW & w = m.l[i / (3 * N_EXP)]; const size_t n = fp4_row(E) * FF; const char * p = (i / N_EXP % 3 == 0 ? w.up : i / N_EXP % 3 == 1 ? w.gate : w.down) + (size_t) (i % N_EXP) * n;
             const uintptr_t a = (uintptr_t) p & ~(uintptr_t) 4095; madvise((void *) a, (uintptr_t) p + n - a, 22 /* MADV_POPULATE_READ */);
         }
+        if (m.draft()) for (int i = t; i < DR_LAYER * 3 * DR_EXP; i += N_THREAD) { // the draft's: else its first calls after a start take the page faults
+            const LayerW & w = m.l[N_LAYER + i / (3 * DR_EXP)]; const size_t n = fp4_row(E) * FF; const char * p = (i / DR_EXP % 3 == 0 ? w.up : i / DR_EXP % 3 == 1 ? w.gate : w.down) + (size_t) (i % DR_EXP) * n;
+            const uintptr_t a = (uintptr_t) p & ~(uintptr_t) 4095; madvise((void *) a, (uintptr_t) p + n - a, 22);
+        }
     });
     if (!o.prior.empty()) {
         std::ifstream in(o.prior); int l, n;
@@ -120,7 +124,7 @@ Prompt::Prompt(Engine & e, const PromptOpts & o) : e_(e), o_(o) {
     orow_ = (int16_t *) pin(4 * 2 * W * D * 2, 1); orowd_ = (float *) pin(4 * 2 * W * 4, 1); okey_ = (int16_t *) pin(4 * 2 * W * IDX_D * 2, 1); okeyd_ = (float *) pin(4 * 2 * W * 4, 1);
     osg_ = (float *) pin((size_t) 6 * P_LAST * 2 * D * 4, 1);
     for (int s = 0; s < 4; ++s) rd_[s] = (float *) pin((size_t) Conv::rows(s, nctx_) * 4 + 4096, 1);
-    wd_ = (float *) pin((size_t) N_LAYER * WIN * 4, 1); of_ = (float *) pin((size_t) P_LAST * DR_FEAT * 4, 1); lastR_ = (float *) pin((size_t) (S * E + 8) * 4, 1);
+    wd_ = (float *) pin((size_t) N_LANE * N_LAYER * WIN * 4, 1); of_ = (float *) pin((size_t) std::max(P_LAST, N_LANE * DR_CTX) * DR_FEAT * 4, 1); lastR_ = (float *) pin((size_t) N_LANE * (S * E + 8) * 4, 1);
     h_ = (PGroup *) node_alloc(W * N_USED * HG * sizeof(PGroup), -1, true);
     for (int k = 0; k < N_NODE; ++k) yl_[k] = (float *) node_alloc(W * (E / N_NODE) * 4, k, true);
     for (int t = 0; t < N_THREAD; ++t) tmp_[t] = (char *) node_alloc(1 << 18, node_of(t));
@@ -131,9 +135,14 @@ Prompt::Prompt(Engine & e, const PromptOpts & o) : e_(e), o_(o) {
         const float * k = m.l[l].kv_norm; float * g = dims_ + l * D; float mx = 0; for (int i = 0; i < D; ++i) mx = std::max(mx, std::fabs(k[i]));
         for (int i = 0; i < D; ++i) g[i] = std::max(1e-3f * mx, i < D - ROT ? std::fabs(k[i]) : std::max(std::fabs(k[i & ~1]), std::fabs(k[i | 1])));
     }
-    logits_.resize(N_VOCAB); feats_.resize((size_t) P_LAST * DR_FEAT);
+    logits_.resize((size_t) N_LANE * N_VOCAB); feats_.resize((size_t) P_LAST * DR_FEAT);
+    if (const int rest = N_VOCAB - m.out.rows; rest > 0 && rest % (4 * N_NODE) == 0)
+        e.model().pack_q6_slice(head_rest_, m.file().get("output.weight"), E, m.out.rows, rest);
 }
-Prompt::~Prompt() { if (g_) { pg_ready(g_); gpu_first(e_.card()->gpu(), nullptr, nullptr); pg_close(g_); } } // the pinned memory goes with the process, as the engine's does
+Prompt::~Prompt() {
+    for (int k = 0; k < N_NODE; ++k) if (head_rest_.p[k]) node_free(head_rest_.p[k], head_rest_.stride * (size_t) (head_rest_.per_node / 4));
+    if (g_) { pg_ready(g_); gpu_first(e_.card()->gpu(), nullptr, nullptr); pg_close(g_); }
+} // the pinned memory goes with the process, as the engine's does
 
 // ---- costs, ms; measured on this machine ----
 double Prompt::cpu_cost(int c) const { return c ? std::max(0.18, 0.06 + 0.047 * c) : 0; }                   // an expert for c tokens on all threads
@@ -182,7 +191,7 @@ void Prompt::worker(int t) {
 
 void Prompt::upgate(Job & j, int nd, int i, char * tmp) { // 32 rows of up and gate of an expert for all its tokens
     const int k = i / UB, b = i % UB, e = j.ex[(size_t) k]; const LayerW & w = e_.model().l[j.l];
-    const Fp4Rows up = fp4_rows(w.up, E, FF, e, nd), gt = fp4_rows(w.gate, E, FF, e, nd);
+    const Fp4Rows up = w.exp_up(e, nd), gt = w.exp_gate(e, nd);
     float * u = (float *) tmp, * g = u + 64 * 32; const PGroup * a[64];
     for (int p = j.at[(size_t) k], z = j.at[(size_t) k + 1]; p < z; p += 64) {
         const int m = std::min(64, z - p);
@@ -199,12 +208,13 @@ void Prompt::upgate(Job & j, int nd, int i, char * tmp) { // 32 rows of up and g
 void Prompt::down(Job & j, int nd, int i, char * tmp) { // 32 columns of the output for a batch of pairs
     const int b = i / DS, s = i % DS; const LayerW & w = e_.model().l[j.l];
     while (j.done2[nd][s].load(std::memory_order_acquire) != b && !quit_) _mm_pause(); // the batch before this one adds to the same columns
+    if (quit_) return;
     float * y = yl_[nd] + (size_t) s * (size_t) j.n * 32, * o = (float *) tmp; const PGroup * a[64];
     if (b == 0) memset(y, 0, (size_t) j.n * 128);
     for (int q = j.bat[(size_t) b]; q < j.bat[(size_t) b + 1]; ++q) {
         const Job::Piece & c = j.pc[(size_t) q]; const int m = c.z - c.a;
         for (int z = 0; z < m; ++z) a[z] = h_ + (size_t) (c.a + z) * HG;
-        fp4_many(fp4_rows(w.down, FF, E, j.ex[(size_t) c.k], nd), s * 32, 32, FF, a, m, o, 32);
+        fp4_many(w.exp_down(j.ex[(size_t) c.k], nd), s * 32, 32, FF, a, m, o, 32);
         for (int z = 0; z < m; ++z) mad1(o + z * 32, j.wt[(size_t) (c.a + z)], 32, y + (size_t) j.tok[(size_t) (c.a + z)] * 32);
     }
     if (b + 2 == (int) j.bat.size()) { // done: to the card's node
@@ -230,8 +240,8 @@ void Prompt::copier(int t) { // brings experts to the card and the card's rows t
         while (s != shead_.load(std::memory_order_acquire)) {
             Store & q = sq_[s % NS];
             if (!pg_done(g_, q.mark)) return;
-            Conv & cv = e_.conv();
-            if (q.kind == 0) for (int i = 0; i < q.n; ) { const int64_t p = q.base + i; const int m = std::min(q.n - i, Engine::RING - (int) (p % Engine::RING)); memcpy(e_.win(nd, q.at, p), q.src + (size_t) i * D, (size_t) m * D * 2); memcpy(&e_.win_d(nd, q.at, p), q.d + i, (size_t) m * 4); i += m; }
+            Conv & cv = *q.a->cv;
+            if (q.kind == 0) for (int i = 0; i < q.n; ) { const int64_t p = q.base + i; const int m = std::min(q.n - i, Engine::RING - (int) (p % Engine::RING)); memcpy(Engine::win(*q.a, nd, q.at, p), q.src + (size_t) i * D, (size_t) m * D * 2); memcpy(&Engine::win_d(*q.a, nd, q.at, p), q.d + i, (size_t) m * 4); i += m; }
             else if (q.kind == 1) { memcpy(cv.row[nd][q.at] + (size_t) q.base * D, q.src, (size_t) q.n * D * 2); memcpy(cv.row_d[nd][q.at] + q.base, q.d, (size_t) q.n * 4); }
             else if (nd == q.at) { memcpy(cv.key[q.at] + (size_t) q.base * IDX_D, q.src, (size_t) q.n * IDX_D * 2); memcpy(cv.key_d[q.at] + q.base, q.d, (size_t) q.n * 4); }
             --q.left; ++s;
@@ -241,44 +251,54 @@ void Prompt::copier(int t) { // brings experts to the card and the card's rows t
     while (!quit_) {
         stores();
         int u = -1; // the queue to serve: the first that has something to do
-        for (int i = 0; i < 2 && u < 0; ++i) while (f[i] != fq_[i].head.load(std::memory_order_acquire)) { if (fq_[i].q[f[i] % NQ].state != 2) { u = i; break; } ++f[i]; }
+        for (int i = 0; i < 2 && u < 0; ++i) while (f[i] != fq_[i].head.load(std::memory_order_acquire)) { if (fq_[i].q[f[i] % NQ].state != 2) { u = i; break; } ++f[i]; fcur_[c][i].store(f[i], std::memory_order_release); }
         if (u < 0) { _mm_pause(); continue; }
         Fill & q = fq_[u].q[f[u] % NQ];
-        if (int st = 0; q.state == 0) {
+        int st = q.state;
+        if (st == 0) {
             if (!pg_done(g_, q.mark)) { idle(); continue; } // its slot's last user is not through
-            if (!q.state.compare_exchange_strong(st, 1) && st == 2) { ++f[u]; continue; }
+            q.state.compare_exchange_strong(st, 1);
         }
+        if (st == 2) { ++f[u]; fcur_[c][u].store(f[u], std::memory_order_release); continue; } // dropped, perhaps just now: its slot may hold decode weights again
         const LayerW & w = e_.model().l[q.l]; const size_t at = (size_t) q.slot * P_SLOT; double t0 = now_ms();
         for (int m = 0; m < 3; ++m) {
-            const Fp4Rows x = m < 2 ? fp4_rows(m ? w.gate : w.up, E, FF, q.e, nd) : fp4_rows(w.down, FF, E, q.e, nd); const size_t all = m < 2 ? PIECE : PIECE_D, n = all / (size_t) parts;
-            const int k = c * RING + r; for (bool mv; (mv = pg_weights_move(g_)) || (used[r] && !pg_fill_free(g_, k)); ) { const double x = mv ? now_ms() : 0; idle(); if (mv) t0 += now_ms() - x; if (quit_) return; }
+            const Fp4Rows x = m == 0 ? w.exp_up(q.e, nd) : m == 1 ? w.exp_gate(q.e, nd) : w.exp_down(q.e, nd); const size_t all = m < 2 ? PIECE : PIECE_D, n = all / (size_t) parts;
+            const int k = c * RING + r; for (bool mv; (mv = pg_weights_move(g_)) || (used[r] && !pg_fill_free(g_, k)); ) { const double x0 = mv ? now_ms() : 0; idle(); if (mv) t0 += now_ms() - x0; if (quit_) return; }
             char * d = ring_[c] + (size_t) r * PIECE_D; piece(d, x.p + n * (size_t) part, n);
             pg_fill(g_, at + (m == 0 ? 0 : m == 1 ? PIECE * N_NODE : 2 * PIECE * N_NODE) + (size_t) nd * all + n * (size_t) part, d, n, k);
             used[r] = true; r = (r + 1) % RING;
         }
         if (q.left.fetch_sub(1) == 1) { ++times.fills; pg_filled(g_, q.slot); q.state.store(3, std::memory_order_release); }
-        ++f[u]; if (c == 0) fill_ms_ = fill_ms_ + 0.1 * (now_ms() - t0 - fill_ms_);
+        ++f[u]; fcur_[c][u].store(f[u], std::memory_order_release); if (c == 0) fill_ms_ = fill_ms_ + 0.1 * (now_ms() - t0 - fill_ms_);
     }
 }
 
-void Prompt::store(int kind, int at, int base, int n, const int16_t * src, const float * d) {
+void Prompt::store(Lane & a, int kind, int at, int base, int n, const int16_t * src, const float * d) {
     if (n < 1) return;
     const unsigned h = shead_; Store & s = sq_[h % NS]; SPIN(s.left == 0);
-    s.mark = last_kv_; s.kind = kind; s.at = at; s.base = base; s.n = n; s.src = src; s.d = d; s.left = N_NODE;
+    s.a = &a; s.mark = last_kv_; s.kind = kind; s.at = at; s.base = base; s.n = n; s.src = src; s.d = d; s.left = N_NODE;
     shead_.store(h + 1, std::memory_order_release);
 }
 void Prompt::flush_stores() { for (int i = 0; i < NS; ++i) SPIN(sq_[i].left == 0); }
 
 // ---- planning ----
 void Prompt::ask(int u, int half, int l, int e, int slot, int mark) {
-    Queue & Q = fq_[u]; const unsigned h = Q.head; Fill & q = Q.q[h % NQ];
+    Queue & Q = fq_[u]; const unsigned h = Q.head;
+    for (int c = 0; c < NC; ++c) SPIN(h - fcur_[c][u].load(std::memory_order_acquire) < (unsigned) NQ);
+    Fill & q = Q.q[h % NQ];
     q.l = l; q.e = e; q.slot = slot; q.mark = mark; q.left = NC; q.state = 0; have_[half][e] = &q;
     Q.head.store(h + 1, std::memory_order_release);
 }
 static double guess(int n) { return 45 + 0.11 * n; }       // ms a step of n tokens takes, about
 void Prompt::want(int k) { // the experts step k will probably use, most used first
     const int half = k & 1, H = slots_ / 2;
-    for (Fill *& q : have_[half]) { if (q) { int z = 0; q->state.compare_exchange_strong(z, 2); } q = nullptr; }
+    for (Fill *& q : have_[half]) {
+        if (q) {
+            int z = 0;
+            if (!q->state.compare_exchange_strong(z, 2) && z == 1) SPIN(q->state.load(std::memory_order_acquire) == 3); // wait for in-flight copier writes to this slot before reusing it
+        }
+        q = nullptr;
+    }
     spare_[half] = 0; mark_[half] = pg_mark(g_);
     if (k >= n_steps_ || H < 1) return;
     const int l = steps_[(size_t) k].l, n = steps_[(size_t) k].n; const float * f = &stat_[(size_t) l * N_EXP];
@@ -410,7 +430,7 @@ bool Prompt::relay(int l, bool started) {
 // waves runs after this layer
 void Prompt::layer(const Step & s, int k, bool started, bool ends) {
     const int l = s.l, half = k & 1, st = ratio(l) ? source_slot(kv_source(l)) : 0, r = ratio(l);
-    const int lo = l < DEC_FIRST ? e_.enc_lo_ : o_.replay && from(l) > base_ ? from(l) : e_.dec_lo_;
+    const int lo = l < DEC_FIRST ? e_.a_->enc_lo : o_.replay && from(l) > base_ ? from(l) : e_.a_->dec_lo;
     if (pair_ > 0) pg_window_kept(g_, l);
     if (is_kv_source(l) && !started) load_rows(st, Conv::rows(st, pair_));
     for (int i = 0; i < nw_; ++i) {
@@ -426,8 +446,8 @@ void Prompt::layer(const Step & s, int k, bool started, bool ends) {
             if (r == 2 && (in.p0 & 1)) { float * pd = osg_ + (size_t) (3 + st) * P_LAST * 2 * D; memcpy(pd, e_.pool_in(st, in.p0 - 1, 0), (size_t) 2 * D * 4); pg_pend(g_, pd); }
         }
         pg_kv(g_, in, l, out, false); last_kv_ = pg_mark(g_);
-        store(0, l, in.p0, in.n, out.kv, out.kvd);
-        if (src) { store(1, st, b0, nb, out.row, out.rowd); store(2, st, b0, nb, out.key, out.keyd); }
+        store(*e_.a_, 0, l, in.p0, in.n, out.kv, out.kvd);
+        if (src) { store(*e_.a_, 1, st, b0, nb, out.row, out.rowd); store(*e_.a_, 2, st, b0, nb, out.key, out.keyd); }
         if (trace) trace("kv", l, in);
         if (l >= DEC_FIRST) if (const int c = std::min(in.n, out_from(l) - in.p0); c > 0) { // these only had to leave their rows
             pg_drop(g_, in.w, c); w.in.p0 += c; w.in.n -= c;
@@ -457,6 +477,7 @@ void Prompt::layer(const Step & s, int k, bool started, bool ends) {
     }
     if (nw_ > 1 && !w_[0].in.n) { std::swap(w_[0], w_[1]); nw_ = 1; }
     want(k + 2);
+    if (k + 2 >= n_steps_) pg_restore_half(g_, half);
     const double now = now_ms(); if (t_last_ > 0 && k > 0) { t_step_ = now - t_last_; n_step_ = s.n; } t_last_ = now;
 }
 
@@ -490,16 +511,35 @@ const uint16_t * Prompt::row(int pos) const {
     return (*pictures)[i].p->rows.data() + (size_t) (pos - (*pictures)[i].at) * E;
 }
 
+// Token x of a wave stands at pos of a conversation: its first row, and the Engram rows of its last four tokens.
+void Prompt::gather(Wave & w, int x, const uint16_t * emb, const std::vector<int32_t> & hist, int pos) {
+    const Model & m = e_.model();
+    memcpy(w.emb + (size_t) x * E, emb, E * 2); pic_[w.in.p0 - pair_ + x] = is_image(hist[(size_t) pos]);
+    for (int e = 0; e < 2; ++e) { const EngramW & g = m.eg[e]; uint64_t roll = 0; bool blocked = false;
+        for (int s = 0; s < 4; ++s) {
+            const int q = pos - s; if (s > 0) blocked = blocked || q < 0 || is_image(hist[(size_t) std::max(0, q)]);
+            const bool pad = s == 0 ? is_image(hist[(size_t) q]) : blocked; const uint64_t id = (uint64_t) (pad ? m.engram_pad : m.engram_map[(size_t) hist[(size_t) q]]);
+            roll = s == 0 ? id * g.mult[0] : roll ^ id * g.mult[s];
+            for (int h = 0; s > 0 && h < 8; ++h) { const int b = (s - 1) * 8 + h; alignas(32) float v[NG_KEY]; engram_row(m.engram_table, roll % g.prime[b] + g.offset[b], v); char * d = (char *) w.acts[e] + (size_t) x * d4_row(NG_IN) + (size_t) b * 2 * D4 * 4; d4_put(v, d); d4_put(v + 128, d + D4 * 4); }
+        } }
+}
+
 void Prompt::drive(const int32_t * tok, int n, const std::function<bool(int)> & progress) {
     if (pictures) for (const PictureAt & a : *pictures) if (a.p->rows.empty() && a.at < e_.n() && a.at + a.p->tokens() > e_.n() - n) look(*a.p);
-    const int P = e_.n() - n; const std::vector<int32_t> & hist = e_.conv().tok; const Model & m = e_.model();
+    const int P = e_.n() - n; const std::vector<int32_t> & hist = e_.conv().tok;
     const bool whole = !o_.replay; const int top = whole ? N_LAYER : DEC_FIRST;
     const std::vector<int> cut = cuts(n, P & 1, o_);
     const int waves = (int) cut.size() - 1; int most = 0; for (int i = 0; i < waves; ++i) most = std::max(most, cut[(size_t) i + 1] - cut[(size_t) i]);
     nw_ = waves > 1 && o_.waves > 1 && n >= o_.pair_from ? 2 : 1;
     if (most > P_WAVE || waves % nw_) throw std::runtime_error("prompt: a batch of " + std::to_string(most) + " tokens"); // the buffers hold P_WAVE
     int steps_n = 0; for (int i = 0; i < waves; i += nw_) steps_n = std::max(steps_n, cut[(size_t) std::min(i + nw_, waves)] - cut[(size_t) i]);
-    PgConf c{}; c.waves = nw_; c.n = most; c.rows = P + n; c.keys = P + n; c.engram = true; c.dims = dims_; c.slots = std::min(o_.slots, 2 * (SPARE + 8 + (int) (guess(steps_n) / fill_ms_)));
+    int want_slots = 0;
+    if (steps_n > 80) {
+        const int sp = std::min(SPARE, std::max(4, steps_n / 16));
+        const int cap = std::min(std::max(6, steps_n / 6), (int) (guess(steps_n) / fill_ms_));
+        want_slots = 2 * (sp + 2 + cap);
+    }
+    PgConf c{}; c.waves = nw_; c.n = most; c.rows = P + n; c.keys = P + n; c.engram = true; c.dims = dims_; c.slots = std::min(o_.slots, want_slots);
     slots_ = pg_begin(g_, c); if (slots_ < 0) throw std::runtime_error("prompt: the card has no room for this context");
     pin_rows(P + n); two_ = nw_ > 1; base_ = P;
     const auto tail_steps = [&](int end, int have) { // of the last pair
@@ -510,7 +550,7 @@ void Prompt::drive(const int32_t * tok, int n, const std::function<bool(int)> & 
     for (auto & h : have_) for (Fill *& q : h) q = nullptr;
     t_step_ = 0; t_last_ = 0; want(0); want(1);
     pg_att_weights(g_, att_[0], p_att(0).size); pg_ffn_weights(g_, ffn_[0], p_ffn().size);
-    if (P > 0) for (int l = 0; l < N_LAYER; ++l) { const int lo = std::max({0, P - (WIN - 1), l < DEC_FIRST ? e_.enc_lo_ : e_.dec_lo_}), q = P - lo; for (int i = 0; i < q; ++i) wd_[l * WIN + i] = e_.win_d(1, l, lo + i); pg_window(g_, l, q, e_.win(1, l, 0), Engine::RING, lo, wd_ + l * WIN); }
+    if (P > 0) for (int l = 0; l < N_LAYER; ++l) { const int lo = std::max({0, P - (WIN - 1), l < DEC_FIRST ? e_.a_->enc_lo : e_.a_->dec_lo}), q = P - lo; for (int i = 0; i < q; ++i) wd_[l * WIN + i] = e_.win_d(1, l, lo + i); pg_window(g_, l, q, e_.win(1, l, 0), Engine::RING, lo, wd_ + l * WIN); }
 
     if (o_.prof > 1) pg_prof(g_, true);
     int k = 0;
@@ -520,15 +560,7 @@ void Prompt::drive(const int32_t * tok, int n, const std::function<bool(int)> & 
         for (int j = 0; j < nw_; ++j) w_[j].m1 = -1, w_[j].in = {j, cut[(size_t) (i + j + 1)] - cut[(size_t) (i + j)], P + cut[(size_t) (i + j)], pair_}, w_[j].cpu = false;
         const auto each = [&](int t, const auto & f) { Wave & w = w_[t >= w_[0].in.n]; const int x = t - (w.in.p0 - pair_); f(w, x, w.in.p0 + x); };
         parallel(all, [&](int t) { each(t, [&](Wave & w, int x, int pos) {
-            const auto fetch = [&](int back) { return pos - back; };
-            memcpy(w.emb + (size_t) x * E, row(pos), E * 2); pic_[t] = is_image(hist[(size_t) pos]);
-            for (int e = 0; e < 2; ++e) { const EngramW & g = m.eg[e]; uint64_t roll = 0; bool blocked = false;
-                for (int s = 0; s < 4; ++s) {
-                    const int q = fetch(s); if (s > 0) blocked = blocked || q < 0 || is_image(hist[(size_t) std::max(0, q)]);
-                    const bool pad = s == 0 ? is_image(hist[(size_t) q]) : blocked; const uint64_t id = (uint64_t) (pad ? m.engram_pad : m.engram_map[(size_t) hist[(size_t) q]]);
-                    roll = s == 0 ? id * g.mult[0] : roll ^ id * g.mult[s];
-                    for (int h = 0; s > 0 && h < 8; ++h) { const int b = (s - 1) * 8 + h; alignas(32) float v[NG_KEY]; engram_row(m.engram_table, roll % g.prime[b] + g.offset[b], v); char * d = (char *) w.acts[e] + (size_t) x * d4_row(NG_IN) + (size_t) b * 2 * D4 * 4; d4_put(v, d); d4_put(v + 128, d + D4 * 4); }
-                } } }); });
+            gather(w, x, row(pos), hist, pos); }); });
         any_pic_ = std::any_of(hist.begin() + pair_, hist.begin() + pair_ + all, is_image);
         pg_ropes(g_, pair_ - 1, all + 1);
         for (int j = 0; j < nw_; ++j) pg_embed(g_, w_[j].in, w_[j].emb);
@@ -542,18 +574,22 @@ void Prompt::drive(const int32_t * tok, int n, const std::function<bool(int)> & 
                 finish_cpu(w); pg_att_in(g_, w.in, DEC_FIRST, true, w.cpu, true); w.cpu = false;
                 PKvOut out{}; out.row = orow_ + q * D; out.rowd = orowd_ + q; out.key = okey_ + q * IDX_D; out.keyd = okeyd_ + q;
                 pg_kv(g_, w.in, DEC_FIRST, out, true); last_kv_ = pg_mark(g_);
-                store(1, 3, w.in.p0, w.in.n, out.row, out.rowd); store(2, 3, w.in.p0, w.in.n, out.key, out.keyd);
+                store(*e_.a_, 1, 3, w.in.p0, w.in.n, out.row, out.rowd); store(*e_.a_, 2, 3, w.in.p0, w.in.n, out.key, out.keyd);
             }
         }
         bool go = true;
         if (!final) {
             flush_stores(); times.encode += now_ms() - a;
             // the caller finds the engine as if the prompt ended here, and may take a snapshot; the decoder layers have not run
-            std::vector<int32_t> & held = e_.conv().tok; const int done = cut[(size_t) (i + nw_)], at = P + done, dec = e_.dec_lo_;
-            held.resize((size_t) at); e_.enc_lo_ = std::max(e_.enc_lo_, at - Engine::RING); if (!whole) e_.dec_lo_ = at;
-            keep_pend(at, std::min(P_LAST, w_[nw_ - 1].in.n));
+            std::vector<int32_t> & held = e_.conv().tok; const int done = cut[(size_t) (i + nw_)], at = P + done, dec = e_.a_->dec_lo;
+            held.resize((size_t) at); e_.a_->enc_lo = std::max(e_.a_->enc_lo, at - Engine::RING); if (!whole) e_.a_->dec_lo = at;
+            const int kept = std::min(P_LAST, w_[nw_ - 1].in.n);
+            keep_pend(at, kept);
+            if (at - kept > pair_) e_.a_->pend_lo = std::max(e_.a_->pend_lo, at - kept);
+            e_.a_->pend_lo = std::max(e_.a_->pend_lo, at - Engine::RING);
             whole_at_ = at; go = !progress || progress(done);
-            if (!go) e_.dec_lo_ = dec; // the tail follows
+            if (go && n - done >= std::max(1, o_.replay) && pause && pause()) throw Pause{}; // what is left is long enough to make the decoder layers' windows
+            if (!go) e_.a_->dec_lo = dec; // the tail follows
             held.insert(held.end(), tok + done, tok + n);
         }
         else times.encode += now_ms() - a;
@@ -578,8 +614,130 @@ void Prompt::drive(const int32_t * tok, int n, const std::function<bool(int)> & 
     if (o_.prof > 1) { pg_prof_print(g_); pg_prof(g_, false); }
 }
 
+std::string Prompt::crew(const std::function<void()> & f) {
+    gpu_stop(e_.card()->gpu());
+    quit_ = 0; posted_ = 0; fq_[0].head = 0; fq_[1].head = 0; shead_ = 0;
+    for (int c = 0; c < NC; ++c) { fcur_[c][0] = 0; fcur_[c][1] = 0; }
+    std::string err;
+    e_.pool().run([&](int t) {
+        _mm_setcsr(_mm_getcsr() | 0x8040);
+        if (t == 0) { try { f(); } catch (const Left &) { broken_ = true; } catch (const Pause &) { paused_ = true; } catch (const std::exception & x) { broken_ = true; err = x.what(); } quit_ = 1; }
+        else if (t >= N_THREAD - NC) copier(t); else worker(t);
+    });
+    for (Wave & w : w_) { w.job->seq = ~0u; w.job->inside = 0; w.cpu = false; }
+    par_->seq = ~0u; for (int i = 0; i < NS; ++i) sq_[i].left = 0;
+    pg_end(g_); gpu_first(e_.card()->gpu(), [](void * p) { pg_ready((PGpu *) p); }, g_); // the decode weights are on their way back; the next step waits for them
+    e_.card_lost();
+    return err;
+}
+
+void Prompt::drive_many(Chat * ch, int nc) {
+    int load[2] = {}, all = 0, held = 0; std::vector<Chat *> o; for (int i = 0; i < nc; ++i) o.push_back(&ch[i]);
+    std::sort(o.begin(), o.end(), [](Chat * a, Chat * b) { return a->n > b->n; });
+    int win = 0, rope = 0, at = 0;
+    for (Chat * c : o) { // the longest first, each to the wave with less in it
+        c->wave = load[1] < load[0]; c->s = {load[c->wave], c->n, c->P, win, P_KWIN + at, at, rope, (int) (c - ch)};
+        load[c->wave] += c->n; win += WIN + c->n; rope += c->n + 1; at += (c->P + c->n + 7) & ~7; all += c->n; held += c->P + c->n;
+    }
+    if (std::max(load[0], load[1]) > P_WAVE || win > P_KWIN || !load[1]) throw std::runtime_error("prompt: too much for one read");
+    int want_slots = 0;
+    if (all > 80) { const int sp = std::min(SPARE, std::max(4, all / 16)), cap = std::min(std::max(6, all / 6), (int) (guess(all) / fill_ms_)); want_slots = 2 * (sp + 2 + cap); }
+    PgConf c{}; c.waves = 2; c.n = std::max(load[0], load[1]); c.rows = at; c.keys = at; c.engram = true; c.dims = dims_; c.slots = std::min(o_.slots, want_slots);
+    slots_ = pg_begin(g_, c); if (slots_ < 0) throw std::runtime_error("prompt: the card has no room for these contexts");
+    nw_ = 2; two_ = true; base_ = pair_ = 0; end_ = 1 << 30; n_feat_ = 0; any_pic_ = false; // no layer drops tokens here
+    corr_ = 0; t_cpu_end_ = 0; steps_.clear(); for (int l = 0; l < N_LAYER; ++l) steps_.push_back({l, all}); n_steps_ = N_LAYER;
+    for (auto & h : have_) for (Fill *& q : h) q = nullptr;
+    t_step_ = 0; t_last_ = 0; want(0); want(1);
+    pg_att_weights(g_, att_[0], p_att(0).size); pg_ffn_weights(g_, ffn_[0], p_ffn().size);
+    const int first[2] = {0, load[0]}; std::vector<Chat *> in[2]; std::vector<PSeg> seg[2];
+    for (int i = 0; i < 2; ++i) { w_[i].m1 = -1; w_[i].in = {i, load[i], first[i], 0}; w_[i].cpu = false; for (Chat * q : o) if (q->wave == i) in[i].push_back(q), seg[i].push_back(q->s); }
+    std::vector<std::pair<Chat *, int>> who((size_t) all); for (Chat * q : o) for (int i = 0; i < q->n; ++i) who[(size_t) (first[q->wave] + q->s.t0 + i)] = {q, i};
+    parallel(all, [&](int t) { const auto [q, i] = who[(size_t) t]; gather(w_[q->wave], q->s.t0 + i, e_.model().embd + (size_t) q->tok[i] * E, q->a->cv->tok, q->P + i); });
+    for (Chat * q : o) pgs_ropes(g_, q->s);
+    for (int i = 0; i < 2; ++i) pg_embed(g_, w_[i].in, w_[i].emb);
+    constexpr int SG = P_LAST / N_LANE; // of every chat's last tokens the pooling inputs are kept
+    for (int l = 0; l < N_LAYER; ++l) {
+        const int half = l & 1, st = ratio(l) ? source_slot(kv_source(l)) : 0, r = ratio(l); const bool src = is_kv_source(l), more = l + 1 < N_LAYER; size_t rd = 0;
+        for (Chat * q : o) {
+            const Lane & a = *q->a; const int P = q->P, lo = std::max({0, P - (WIN - 1), a.lo_of(l)}), k = P - lo; float * d = wd_ + (size_t) (q->s.id * N_LAYER + l) * WIN;
+            for (int i = 0; i < k; ++i) d[i] = Engine::win_d(a, 1, l, lo + i);
+            pgs_window(g_, q->s, l, k, Engine::win(a, 1, l, 0), Engine::RING, lo, d);
+            if (const int n = Conv::rows(st, P); src && n > 0) { memcpy(rd_[st] + rd, a.cv->row_d[1][st], (size_t) n * 4); pgs_rows(g_, q->s, n, a.cv->row[1][st], rd_[st] + rd); pgs_keys(g_, q->s, n, a.cv->key[st], a.cv->key_d[st]); rd += (size_t) n; }
+        }
+        for (int i = 0; i < 2; ++i) {
+            if (alive_ && *alive_ && !(*alive_)()) throw Left{};
+            Wave & w = w_[i]; const bool last = i == 1; const int ns = (int) seg[i].size(); PKvOut out[N_LANE] = {}; int lo[N_LANE];
+            att_in(w, l);
+            if (l > DR_FROM && l <= DR_FROM + 3) for (Chat * q : in[i]) { const int k = std::min(q->n, DR_CTX); pgs_features(g_, w.in, q->s, k, of_ + (size_t) (q->s.id * DR_CTX) * DR_FEAT + (size_t) (l - DR_FROM - 1) * E, DR_FEAT); }
+            for (int z = 0; z < ns; ++z) {
+                const Chat & q = *in[i][(size_t) z]; PKvOut & x = out[z]; const size_t k = (size_t) (first[i] + q.s.t0), j = (size_t) st * 2 * P_WAVE + k; lo[z] = q.a->lo_of(l);
+                x.kv = okv_ + ((size_t) l * 2 * P_WAVE + k) * D; x.kvd = okvd_ + (size_t) l * 2 * P_WAVE + k;
+                if (!src) continue;
+                x.row = orow_ + j * D; x.rowd = orowd_ + j; x.key = okey_ + j * IDX_D; x.keyd = okeyd_ + j;
+                if (r == 2) { x.sg = osg_ + (size_t) (st * P_LAST + q.s.id * SG) * 2 * D; x.sg_from = std::max(0, q.n - SG); }
+                if (r == 2 && (q.P & 1)) { float * pd = osg_ + (size_t) ((3 + st) * P_LAST + q.s.id * SG) * 2 * D; memcpy(pd, Engine::pool_in(*q.a, st, q.P - 1, 0), (size_t) 2 * D * 4); pgs_pend(g_, q.s, pd); }
+            }
+            pgs_kv(g_, w.in, l, seg[i].data(), out, ns); last_kv_ = pg_mark(g_);
+            for (int z = 0; z < ns; ++z) {
+                const Chat & q = *in[i][(size_t) z]; const PKvOut & x = out[z];
+                store(*q.a, 0, l, q.P, q.n, x.kv, x.kvd);
+                if (src) { const int b0 = q.P / r, nb = (q.P + q.n) / r - b0; store(*q.a, 1, st, b0, nb, x.row, x.rowd); store(*q.a, 2, st, b0, nb, x.key, x.keyd); }
+            }
+            if (is_index_layer(l)) pgs_pick(g_, w.in, l, seg[i].data(), ns);
+            pgs_attend(g_, w.in, l, seg[i].data(), lo, ns);
+            if (last && more) { if (engram_slot(l + 1) >= 0) pg_eng_weights(g_, eng_[engram_slot(l + 1)], P_ENG); pg_att_weights(g_, att_[l + 1], p_att(l + 1).size); }
+            pg_ffn_in(g_, w.in, nullptr, w.x, w.ids, w.wts);
+            const int m = pg_mark(g_);
+            pg_shexp(g_, w.in);
+            if (last && more) pg_ffn_weights(g_, ffn_[l + 1], p_ffn().size);
+            w.m1 = pg_mark(g_);
+            SPIN(pg_done(g_, m));
+            plan(w, l, half, last);
+        }
+        want(l + 2);
+        if (l + 2 >= n_steps_) pg_restore_half(g_, half);
+        const double now = now_ms(); if (t_last_ > 0 && l > 0) { t_step_ = now - t_last_; n_step_ = all; } t_last_ = now;
+    }
+    for (int i = 0; i < 2; ++i) {
+        Wave & w = w_[i]; finish_cpu(w); pg_att_in(g_, w.in, N_LAYER, true, w.cpu, false); w.cpu = false;
+        for (Chat * q : in[i]) { float * R = lastR_ + (size_t) q->s.id * (S * E + 8); pgs_last(g_, w.in, q->s, R, R + S * E); }
+    }
+    flush_stores(); pg_sync(g_);
+}
+
+bool Prompt::read_many(Reading * q, int nq, const std::function<bool()> & alive) {
+    broken_ = paused_ = false; times.clear(); t_read_ = now_ms(); n_feat_ = 0;
+    if (!g_ || nq < 2 || nq > N_LANE) throw std::runtime_error("prompt: 2 to 4 chats");
+    Chat ch[N_LANE]; int all = 0; const int here = e_.lane();
+    for (int i = 0; i < nq; ++i) {
+        e_.use(q[i].lane); Lane & a = *e_.a_; ch[i] = {&a, q[i].tok, (int) a.cv->tok.size(), q[i].n, 0, {}}; all += q[i].n;
+        if (q[i].n < 1 || q[i].n > MANY_EACH || ch[i].P + q[i].n > a.cv->n_ctx) throw std::runtime_error("prompt: too long to be read with others");
+        for (int k = 0; k < q[i].n; ++k) if (q[i].tok[k] < 0) throw std::runtime_error("prompt: pictures are read alone");
+        pin_rows(ch[i].P + q[i].n);
+    }
+    if (all > MANY_ALL) throw std::runtime_error("prompt: too much for one read");
+    for (int i = 0; i < nq; ++i) { auto & t = ch[i].a->cv->tok; t.insert(t.end(), ch[i].tok, ch[i].tok + ch[i].n); }
+    alive_ = &alive;
+    const std::string err = crew([&] { drive_many(ch, nq); });
+    alive_ = nullptr;
+    if (broken_) { for (int i = 0; i < nq; ++i) ch[i].a->cv->tok.resize((size_t) ch[i].P); broken_ = false; e_.use(here); if (err.empty()) return false; throw std::runtime_error(err); } // the windows before it are untouched
+    constexpr int SG = P_LAST / N_LANE;
+    for (int i = 0; i < nq; ++i) { // what decode goes on from
+        Lane & a = *ch[i].a; const int P = ch[i].P, n = ch[i].n, N = P + n, g = std::min(n, SG), k = std::min(n, DR_CTX);
+        a.enc_lo = std::max(a.enc_lo, N - Engine::RING); a.dec_lo = std::max(a.dec_lo, N - Engine::RING);
+        for (int s = 0; s < 3; ++s) for (int z = 0; z < g; ++z) memcpy(Engine::pool_in(a, s, N - g + z, 0), osg_ + (size_t) (s * P_LAST + i * SG + z) * 2 * D, (size_t) 2 * D * 4);
+        if (N - g > P) a.pend_lo = std::max(a.pend_lo, N - g);
+        a.pend_lo = std::max(a.pend_lo, N - Engine::RING);
+        for (int z = 0; z < k; ++z) memcpy(a.feat + (size_t) ((N - k + z) % Engine::FEATS) * DR_FEAT, of_ + (size_t) (i * DR_CTX + z) * DR_FEAT, (size_t) DR_FEAT * 4);
+        if (k < n) a.dr_lo = a.dr_hi = N - k;
+        float * o = logits_.data() + (size_t) i * N_VOCAB; head(lastR_ + (size_t) i * (S * E + 8), o); q[i].logits = o;
+    }
+    e_.use(here); times.total = now_ms() - t_read_;
+    return true;
+}
+
 bool Prompt::read(const int32_t * tok, int n, const std::function<bool(int)> & progress, const std::function<bool()> & alive) {
-    broken_ = false;
+    broken_ = paused_ = false;
     if (n < 1) return true;
     if (e_.n() + n > e_.conv().n_ctx) throw std::runtime_error("the context is full");
     const double a = now_ms(); times.clear(); t_read_ = a;
@@ -588,48 +746,41 @@ bool Prompt::read(const int32_t * tok, int n, const std::function<bool(int)> & p
     if (lost || (pic && (!g_ || !vision))) throw std::runtime_error("prompt: a picture without its encoder");
     if (!g_ || (n < o_.least && !pic)) { // decode steps
         for (int i = 0; i < n; ) {
-            const int b = std::min(MAX_STEP, n - i); e_.decode(tok + i, b); i += b;
+            const int b = std::min(LANE_STEP, n - i); e_.decode(tok + i, b); i += b;
             memcpy(logits_.data(), e_.logits(b - 1), (size_t) N_VOCAB * 4);
-            n_feat_ = std::min(e_.n(), std::min(P_LAST, n));
-            if (i < n && ((progress && !progress(i)) || (alive && !alive()))) return false; // between steps the engine is consistent
+            if (i < n && ((progress && !progress(i)) || (alive && !alive()))) { n_feat_ = 0; return false; } // between steps the engine is consistent
             if (i == n && progress) progress(i);
         }
+        n_feat_ = std::min(e_.n(), std::min(P_LAST, n));
         for (int i = 0; i < n_feat_; ++i) memcpy(&feats_[(size_t) i * DR_FEAT], e_.features(e_.n() - n_feat_ + i), (size_t) DR_FEAT * 4);
         times.total = now_ms() - a; return true;
     }
     const int P = whole_at_ = e_.n(); alive_ = &alive;
     e_.conv().tok.insert(e_.conv().tok.end(), tok, tok + n);
-    gpu_stop(e_.card()->gpu());
-    quit_ = 0; posted_ = 0; fq_[0].head = 0; fq_[1].head = 0; shead_ = 0;
-    std::string err;
-    e_.pool().run([&](int t) {
-        _mm_setcsr(_mm_getcsr() | 0x8040);
-        if (t == 0) { try { drive(tok, n, progress); } catch (const Left &) { broken_ = true; } catch (const std::exception & x) { broken_ = true; err = x.what(); } quit_ = 1; }
-        else if (t >= N_THREAD - NC) copier(t); else worker(t);
-    });
-    for (Wave & w : w_) { w.job->seq = ~0u; w.job->inside = 0; w.cpu = false; }
-    par_->seq = ~0u; for (int i = 0; i < NS; ++i) sq_[i].left = 0;
-    pg_end(g_); gpu_first(e_.card()->gpu(), [](void * p) { pg_ready((PGpu *) p); }, g_); // the decode weights are on their way back; the next step waits for them
+    const std::string err = crew([&] { drive(tok, n, progress); });
     if (broken_) { // as many tokens as were last consistent, but no windows; rows after them were never read by anyone
-        e_.conv().tok.resize((size_t) whole_at_); e_.enc_lo_ = e_.dec_lo_ = whole_at_; n_feat_ = 0; alive_ = nullptr;
+        e_.conv().tok.resize((size_t) whole_at_); e_.a_->enc_lo = e_.a_->dec_lo = e_.a_->pend_lo = whole_at_; n_feat_ = 0; alive_ = nullptr;
         if (!err.empty()) throw std::runtime_error(err);
         return false;
     }
     alive_ = nullptr;
+    if (paused_) { n_feat_ = 0; return false; } // the engine holds what was read, without the decoder layers' windows
     // what decode goes on from
     const int N = end_, got = N - P, first = o_.replay ? from(N_LAYER - 1) : P; // the layer with the shortest window
-    e_.enc_lo_ = std::max(e_.enc_lo_, N - Engine::RING); e_.dec_lo_ = std::max({e_.dec_lo_, N - Engine::RING, first > P ? first : 0});
+    e_.a_->enc_lo = std::max(e_.a_->enc_lo, N - Engine::RING); e_.a_->dec_lo = std::max({e_.a_->dec_lo, N - Engine::RING, first > P ? first : 0});
     keep_pend(N, sg_n_);
+    if (N - sg_n_ > P) e_.a_->pend_lo = std::max(e_.a_->pend_lo, N - sg_n_);
+    e_.a_->pend_lo = std::max(e_.a_->pend_lo, N - Engine::RING);
     for (int i = 0; i < n_feat_; ++i) { const float * f = of_ + (size_t) i * DR_FEAT; memcpy(&feats_[(size_t) i * DR_FEAT], f, (size_t) DR_FEAT * 4); memcpy(e_.features(N - n_feat_ + i), f, (size_t) DR_FEAT * 4); }
-    head(); if (progress && got == n) progress(n);
+    head(lastR_, logits_.data()); if (progress && got == n) progress(n);
     times.total = now_ms() - a;
     if (o_.prof) printf("prompt: %d tokens at %d in %.0f ms, %.1f tok/s | encoder %.0f, decoder %.0f, %.0f MB of weights to put back | cpu busy %.0f, cpu waited %.0f, card waited %.0f | pairs cpu %lld card %lld, %lld experts on the card of %lld sent, %d slots | d %.4f corr %.1f\n", got, P, times.total, got / times.total * 1e3, times.encode, times.replay, (double) pg_used(g_) * 1e-6, times.cpu_busy, times.cpu_wait, times.gpu_wait, (long long) times.pairs_cpu, (long long) times.pairs_gpu, (long long) times.used, (long long) times.fills, slots_, d_tok_, corr_);
     return got == n;
 }
 
-void Prompt::head() { // the last token's logits, on the CPU: the card's part of the head is not there yet
-    const Model & m = e_.model(); const float * R = lastR_, * pre = R + S * E;
-    alignas(64) static char ab[act_bytes(E)]; const Act a = act_at(ab, E);
+void Prompt::head(const float * R, float * out) { // the last token's logits, on the CPU: the card's part of the head is not there yet
+    const Model & m = e_.model(); const float * pre = R + S * E;
+    alignas(64) char ab[act_bytes(E)]; const Act a = act_at(ab, E);
     alignas(32) float x[E]; double ss = 0;
     for (int i = 0; i < E; ++i) { float v = 0; for (int j = 0; j < S; ++j) v += pre[j] * R[j * E + i]; ss += (double) v * v; x[i] = v; }
     const float k = (float) (1.0 / std::sqrt(ss / E + NORM_EPS));
@@ -638,9 +789,15 @@ void Prompt::head() { // the last token's logits, on the CPU: the card's part of
     const Tensor & t = m.file().get("output.weight"); const int cpu = m.out.rows;
     e_.pool().run([&](int th) {
         const int nd = node_of(th);
-        if (cpu) { const Range r = split(m.out.per_node, TPN, local_of(th)); float * o = logits_.data() + nd * m.out.per_node + r.b; q6_mul(1, m.out.row(nd, r.b), m.out.stride, r.e - r.b, E, &a, &o); }
-        const Range r = split(N_VOCAB - cpu, N_THREAD, slot_of(th)); alignas(64) char row[q6_row(E)];
-        for (int i = r.b; i < r.e; ++i) { q6_pack_row(t.data + (size_t) (cpu + i) * (E / 256 * 210), row, E); float * o = &logits_[(size_t) (cpu + i)]; q6_mul(1, row, 0, 1, E, &a, &o); }
+        if (cpu) { const Range r = split4(m.out.per_node, TPN, local_of(th)); float * o = out + nd * m.out.per_node + r.b; q6_mul(1, m.out, nd, r.b, r.e - r.b, &a, &o); }
+        if (head_rest_.rows) {
+            const Range r = split4(head_rest_.per_node, TPN, local_of(th));
+            float * o = out + cpu + nd * head_rest_.per_node + r.b;
+            q6_mul(1, head_rest_, nd, r.b, r.e - r.b, &a, &o);
+        } else {
+            const Range r = split4(N_VOCAB - cpu, N_THREAD, slot_of(th)); alignas(64) char g[q6_group(E)];
+            for (int i = r.b; i < r.e; i += 4) { const char * src = t.data + (size_t) (cpu + i) * (E / 256 * 210), * four[4] = {src, src + E / 256 * 210, src + E / 256 * 420, src + E / 256 * 630}; q6_pack(four, g, E); float * o = &out[(size_t) (cpu + i)]; q6_mul(1, g, 0, 4, E, &a, &o); }
+        }
     });
 }
 

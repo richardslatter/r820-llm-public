@@ -70,7 +70,7 @@ struct Conn {
     std::string in; size_t pos = 0, scanned = 0; // unread input from pos; no end of headers before `scanned`
     size_t left = 0;                             // of the body or chunk
     bool readable = true, eof = false, half = false; // half: the client has closed its side
-    int64_t deadline = 0;
+    int64_t deadline = 0; bool idle = true;  // idle: nothing of the next request has come
     HttpRequest req;
     // both threads
     std::mutex mu;
@@ -180,8 +180,9 @@ public:
     // a response is complete: the I/O thread goes on with the connection
     void finished(ConnPtr c) {
         { std::lock_guard g(ready_mu_); ready_.push_back(std::move(c)); }
-        if (!has_io_ || !pthread_equal(pthread_self(), io_)) wake();
+        wake_io();
     }
+    void wake_io() { if (!has_io_ || !pthread_equal(pthread_self(), io_)) wake(); }
 
     const std::string name;
 
@@ -222,7 +223,8 @@ private:
             c->fd = fd; c->deadline = now_ms() + lim.header_s * 1000;
             conns_[fd] = c;
             // edge triggered: no epoll_ctl per request, and no wake-ups while a stream is written
-            add(fd, EPOLLIN | EPOLLOUT | EPOLLRDHUP | EPOLLET);
+            try { add(fd, EPOLLIN | EPOLLOUT | EPOLLRDHUP | EPOLLET); }
+            catch (const std::exception & e) { fprintf(stderr, "http: accept: %s\n", e.what()); close(c); }
         }
     }
 
@@ -241,7 +243,7 @@ private:
 
     void resume(const ConnPtr & c) { // after a response
         if (c->fd < 0) return;
-        c->state = Conn::Head; c->scanned = 0; c->req = {};
+        c->state = Conn::Head; c->idle = true; c->scanned = 0; c->req = {};
         { std::lock_guard g(c->mu); if (!c->closing) c->gone = false; if (stop_) c->closing = true; }
         c->in.erase(0, c->pos); c->pos = 0;
         if (c->in.capacity() > 1 << 20) c->in.shrink_to_fit();
@@ -283,7 +285,8 @@ private:
                 const size_t k = std::min((size_t) n, c->left);
                 c->req.body.append(buf_.data(), k); c->left -= k; c->in.assign(buf_.data() + k, (size_t) n - k); c->pos = 0;
             } else if (c->state != Conn::Drain) c->in.append(buf_.data(), (size_t) n);
-            if (c->state != Conn::Drain) c->deadline = now_ms() + (c->state == Conn::Head ? lim.header_s : lim.read_s) * 1000ll;
+            if (c->state == Conn::Body) c->deadline = now_ms() + lim.read_s * 1000ll;
+            else if (c->state == Conn::Head && c->idle) { c->idle = false; c->deadline = now_ms() + lim.header_s * 1000ll; } // for all of the header: single bytes do not buy more time
             return true;
         }
         if (n < 0 && errno == EINTR) return true;
@@ -436,7 +439,7 @@ private:
                 else c->deadline = now + lim.idle_s * 1000; // still reading; TCP_USER_TIMEOUT ends a dead one
             }
             if (c->state != Conn::Busy) continue;
-            if (!c->open || c->beat.empty() || now < c->last + c->beat_ms) continue;
+            if (c->gone || c->fd < 0 || !c->open || c->beat.empty() || now < c->last + c->beat_ms) continue;
             c->last = now;
             if (c->out.empty()) chunk(*c, c->beat);
         }
@@ -490,9 +493,12 @@ void Call::hold(const HttpResponse & head) { // with mu held
 void Call::begin(const HttpResponse & head) { std::lock_guard g(c_->mu); hold(head); }
 
 void Call::heartbeat(const HttpResponse & head, std::string text, int seconds) {
-    std::lock_guard g(c_->mu);
-    hold(head);
-    c_->beat = std::move(text); c_->beat_ms = seconds * 1000ll;
+    {
+        std::lock_guard g(c_->mu);
+        hold(head);
+        c_->beat = std::move(text); c_->beat_ms = seconds * 1000ll;
+    }
+    s_.wake_io();
 }
 
 bool Call::write(std::string_view data) {

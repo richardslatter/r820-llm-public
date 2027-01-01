@@ -1,5 +1,6 @@
 #pragma once
 // The Quadro P2200. Plain interface: gpu.cu is built by nvcc with another compiler than the rest.
+#include "config.h"
 #include <cstddef>
 #include <cstdint>
 
@@ -18,18 +19,28 @@ struct GpuLayer {                       // device offsets into the weight block,
 };
 struct GpuMisc { int64_t engram[2]; int64_t head; int head_g0, head_ng; }; // 4-row groups of the output head
 
-struct GpuUp { const int16_t * src; float d; int row; };    // a K row to load: layer l's window at 256*l + pos%256, the pool from 256*43
+struct GpuUp { const int16_t * src; float d; int row; };    // a K row to load: layer l's window at 256*l + pos%256 from the chat's first row, the pool behind all windows
 struct GpuAttIn {                       // written by the host for an attention job
     int   n_up, same;                   // same: the lists of the last job still hold
-    int   pad0[2], nk[8], pad1[4];
-    uint32_t lst[8][512];               // pool slots of each query's compressed rows
+    int   pad0[2], nk[MAX_STEP];
+    uint32_t lst[MAX_STEP][512];        // pool slots of each query's compressed rows
     GpuUp up[4096];
 };
-struct GpuPick {                        // an index layer's search
+static_assert(offsetof(GpuAttIn, lst) % 16 == 0 && offsetof(GpuAttIn, up) % 16 == 0);
+struct GpuStep {                        // where a step's tokens stand
+    int   pos[MAX_STEP], hi[MAX_STEP];  // position; the last one a token of the draft's block sees
+    int   lo[3][MAX_STEP];              // first position whose window row is held: layers < 20, the others, the draft's
+    int   win[MAX_STEP];                // first window row of its chat
+    float rope[MAX_STEP][2][ROT];       // cos, sin of the plain and the YaRN rope
+};
+static_assert(sizeof(GpuStep) % 16 == 0);
+struct GpuPick {                        // an index layer's search for one chat
     const int16_t * key; const float * key_d; // host rows (device-visible): r0 .. r0+n_new are new
     int   stream, r0, n_new, n;         // n: rows searched; the device holds [0, r0) already
-    int   nv[8];                        // rows each query sees
-    int * out;                          // host: [B][512], ascending (device-visible)
+    int   q0, nq;                       // its queries
+    int   k0, stride;                   // where its keys begin; between two queries' scores
+    int   nv[LANE_STEP];                // rows each query sees
+    int * out;                          // host: [nq][512], ascending (device-visible)
 };
 
 struct GpuConf {
@@ -38,6 +49,7 @@ struct GpuConf {
     int  pool_rows;                     // compressed rows held on the card
     size_t keys;                        // rows of index keys held, all streams together
 };
+constexpr int GPU_WIN = (N_LAYER + DR_LAYER) * 256; // window rows of a chat
 
 struct Gpu;                             // opaque
 Gpu *  gpu_open(const GpuConf & c, const char ** err);  // nullptr: *err says why
@@ -55,13 +67,19 @@ void   gpu_upload(Gpu * g);             // image -> card
 void   gpu_layers(Gpu * g, const GpuLayer * l, int n, const GpuMisc & m);
 
 // jobs run in order; each returns its number. The caller serialises posts.
-int  gpu_step(Gpu * g, int B, int p0, const float * ropes); // [B][2][64]: cos, sin of the plain and the YaRN rope
-int  gpu_att1(Gpu * g, int l, const char * act /* pinned: [B][act_bytes(E)] */, const GpuPick * pick, int groups);     // groups: the last ones the card has
-int  gpu_att2(Gpu * g, int l, const GpuAttIn * in, int win_lo, float * const y[4] /* pinned: [B][E/4] a node */, int groups, bool block = false); // block: all queries see rows win_lo .. p0+B-1
+// The layout for several chats: windows for N_LANE of them and buffers for MAX_STEP tokens in the last bytes of the weight block.
+// head_ng: groups of the output head that still fit before them. Off: these weights come back
+size_t gpu_share_bytes(const Gpu * g);
+void gpu_share(Gpu * g, bool on, int head_ng);
+int  gpu_step(Gpu * g, int B, const GpuStep * s);
+int  gpu_att1(Gpu * g, int l, const char * x /* pinned: [B][act_bytes(E)] */, const GpuPick * pick, int picks, int groups); // groups: the last ones the card has
+int  gpu_att2(Gpu * g, int l, const GpuAttIn * in, float * const y[4] /* pinned: [B][E/4] a node */, int groups, bool block = false); // block: a query sees rows up to hi
+int  gpu_att(Gpu * g, int l, const char * x, const GpuAttIn * in, float * const y[4], int groups); // fused att1 + att2 for non-index layers
 int  gpu_rows(Gpu * g, const GpuAttIn * in);            // only loads in->up
 int  gpu_shexp(Gpu * g, int l, const char * act, const float * cx, float * const y[4]);
 int  gpu_engram(Gpu * g, int e, const char * act, float * const y[4] /* [B][5][E/4] */, int part, int parts);
-int  gpu_head(Gpu * g, const char * act, float * y /* [B][rows] */, int ld);
+int  gpu_head(Gpu * g, const char * act, int B, float * y /* [B][rows] */, int ld);
+void gpu_soon(Gpu * g);                 // a job follows within a few hundred us
 bool gpu_done(Gpu * g, int job);        // cheap, any thread
 void gpu_wait(Gpu * g, int job);
 void gpu_stages(Gpu * g, bool print);                  // RX_STAGES builds: mean time of each stage since the last call

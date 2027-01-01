@@ -11,10 +11,12 @@ namespace rx {
 // rows split evenly over the nodes, each part on its node
 struct Mat {
     int n = 0, rows = 0, per_node = 0;
-    size_t stride = 0;
+    size_t stride = 0;              // bytes from row to row; Q6: from four rows to the next four
     char * p[N_NODE] = {};
-    const char * row(int node, int r) const { return p[node] + stride * (size_t) r; } // r: within the node's part
+    const char * row(int node, int r) const { return p[node] + stride * (size_t) r; } // r: within the node's part; Q8 only
 };
+// rows r0 .. of a node's part of a Q6 matrix times B activations; r0 and nrow are multiples of 4
+inline void q6_mul(int B, const Mat & m, int node, int r0, int nrow, const Act * a, float * const * out) { q6_mul(B, m.p[node], r0, nrow, m.n, a, out); }
 
 // 24 output rows over the four streams' columns of one thread, int16
 struct MixPart { float d[MIX]; int16_t w[MIX][S * E / N_THREAD]; };
@@ -77,10 +79,13 @@ public:
     const uint16_t * markov1 = nullptr; // bf16 [N_VOCAB][MARKOV]
     const float * conf = nullptr;     // [E + MARKOV]
     float conf_markov_max = 0.0f;     // max_tok (markov1[tok] . conf[E..]): exact upper bound for draft head shrinking
-    Mat out;                          // rows of the output head on the CPU
+    Mat out, out2;                    // rows of the output head on the CPU; those it takes over from the card when several chats run
+    int out2_from = 0;                // rows the card keeps then
     size_t bytes = 0;                 // repacked
 
-    void pack_q6(Mat & m, const Tensor & t, int n, int rows, int col0 = 0, int row0 = 0); // rows row0.. of t, columns col0..col0+n
+    void pack_q6(Mat & m, const Tensor & t, int n, int rows);      // the first `rows` rows and n columns of t
+    void pack_q6_slice(Mat & m, const Tensor & t, int n, int row0, int rows);
+    template <class F> void pack_q6(Mat & m, int n, int rows, const F & src); // src(row): its Q6_K blocks
 private:
     Gguf g_;
     std::unique_ptr<Gguf> d_;

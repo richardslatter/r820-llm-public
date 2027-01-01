@@ -6,6 +6,7 @@
 #include <cstring>
 #include <cuda_runtime.h>
 #include <atomic>
+#include <mutex>
 #include <utility>
 #include <vector>
 
@@ -79,24 +80,28 @@ DEV int2 lut4(uint32_t q) { // 16 nibbles -> their values, doubled, as int8
 }
 
 // The products of a tile, from shared memory: R rows x T columns a thread. A warp's lanes are 8 row groups x 4 column groups.
-template <int R, int T>
+// Split R into RB-row chunks so registers stay inside launch_bounds without spilling to local memory.
+template <int R, int T, int RB = (R < 4 ? R : 4)>
 DEV void tile32(const int * xs, int xst, int rl, const int * ys, int tl, int b, bool xscale, float (& acc)[R][T]) {
-    int4 x0[R], x1[R]; float sx[R], cx[R];
 #pragma unroll
-    for (int r = 0; r < R; ++r) {
-        const int * p = xs + (rl + 8 * r) * xst; const int o = xscale ? 4 : 0;
-        x0[r] = *(const int4 *) (p + o + 8 * b); x1[r] = *(const int4 *) (p + o + 4 + 8 * b);
-        if (xscale) { sx[r] = __int_as_float(p[b]); cx[r] = -sx[r] * MF; }
-    }
+    for (int r0 = 0; r0 < R; r0 += RB) {
+        int4 x0[RB], x1[RB]; float sx[RB], cx[RB];
 #pragma unroll
-    for (int t = 0; t < T; ++t) {
-        const int * p = ys + (tl + 4 * t) * D4; const int4 y0 = *(const int4 *) (p + 4 + 8 * b), y1 = *(const int4 *) (p + 8 + 8 * b); const float dy = __int_as_float(p[b]);
+        for (int r = 0; r < RB; ++r) {
+            const int * p = xs + (rl + 8 * (r0 + r)) * xst; const int o = xscale ? 4 : 0;
+            x0[r] = *(const int4 *) (p + o + 8 * b); x1[r] = *(const int4 *) (p + o + 4 + 8 * b);
+            if (xscale) { sx[r] = __int_as_float(p[b]); cx[r] = -sx[r] * MF; }
+        }
 #pragma unroll
-        for (int r = 0; r < R; ++r) {
-            int s = MI;
-            s = __dp4a(x0[r].x, y0.x, s); s = __dp4a(x0[r].y, y0.y, s); s = __dp4a(x0[r].z, y0.z, s); s = __dp4a(x0[r].w, y0.w, s);
-            s = __dp4a(x1[r].x, y1.x, s); s = __dp4a(x1[r].y, y1.y, s); s = __dp4a(x1[r].z, y1.z, s); s = __dp4a(x1[r].w, y1.w, s);
-            acc[r][t] = fmaf(dy, xscale ? fmaf(sx[r], __int_as_float(s), cx[r]) : __int_as_float(s) - MF, acc[r][t]);
+        for (int t = 0; t < T; ++t) {
+            const int * p = ys + (tl + 4 * t) * D4; const int4 y0 = *(const int4 *) (p + 4 + 8 * b), y1 = *(const int4 *) (p + 8 + 8 * b); const float dy = __int_as_float(p[b]);
+#pragma unroll
+            for (int r = 0; r < RB; ++r) {
+                int s = MI;
+                s = __dp4a(x0[r].x, y0.x, s); s = __dp4a(x0[r].y, y0.y, s); s = __dp4a(x0[r].z, y0.z, s); s = __dp4a(x0[r].w, y0.w, s);
+                s = __dp4a(x1[r].x, y1.x, s); s = __dp4a(x1[r].y, y1.y, s); s = __dp4a(x1[r].z, y1.z, s); s = __dp4a(x1[r].w, y1.w, s);
+                acc[r0 + r][t] = fmaf(dy, xscale ? fmaf(sx[r], __int_as_float(s), cx[r]) : __int_as_float(s) - MF, acc[r0 + r][t]);
+            }
         }
     }
 }
@@ -169,19 +174,20 @@ __global__ void __launch_bounds__(32 * WR * WT, MINB) k_mul(const Mul a) {
 
 // ---- the streams ----
 struct Col { float * R; const float * y, * yc; const Mix * mp; Mix * mn; const float4 * fn; const float * nw, * hc; int * xq; int n; };
-// 16 tokens a block, two a warp, a column a lane; 32 columns at a time
+// 16 tokens a block, two a warp, a column a lane; 32 columns at a time. Mix sits in shared memory so registers fit 2 blocks/SM.
 template <bool POST, bool CPU, bool PRE>
-__global__ void __launch_bounds__(256, 1) k_col(const Col a) {
+__global__ void __launch_bounds__(256, 2) k_col(const Col a) {
     __shared__ __align__(16) float4 sf[MIX * 32]; // [output][column]: four streams
-    const int tid = threadIdx.x, lane = tid & 31, t0 = blockIdx.x * 16 + (tid >> 5) * 2;
-    float pre[2][S], post[2][S], c[2][S * S], sm[2][MIX], sr[2] = {0.f, 0.f}, sx[2] = {0.f, 0.f};
+    __shared__ __align__(16) Mix smix[16];
+    const int tid = threadIdx.x, lane = tid & 31, wt = (tid >> 5) * 2, t0 = blockIdx.x * 16 + wt;
+    for (int i = tid; i < 16 * (int) (sizeof(Mix) / 4); i += 256) {
+        const int m_idx = i / (int) (sizeof(Mix) / 4), f_idx = i % (int) (sizeof(Mix) / 4);
+        ((float *) &smix[m_idx])[f_idx] = ((const float *) (a.mp + min(blockIdx.x * 16 + m_idx, a.n - 1)))[f_idx];
+    }
+    __syncthreads();
+    float sm[2][MIX], sr[2] = {0.f, 0.f}, sx[2] = {0.f, 0.f};
 #pragma unroll
     for (int t = 0; t < 2; ++t) {
-        const Mix * m = a.mp + min(t0 + t, a.n - 1);
-#pragma unroll
-        for (int i = 0; i < S; ++i) { pre[t][i] = m->pre[i]; post[t][i] = m->post[i]; }
-#pragma unroll
-        for (int i = 0; i < S * S; ++i) c[t][i] = m->c[i];
 #pragma unroll
         for (int i = 0; i < MIX; ++i) sm[t][i] = 0.f;
     }
@@ -209,8 +215,9 @@ __global__ void __launch_bounds__(256, 1) k_col(const Col a) {
         float r[2][S]; const float nw = w;
 #pragma unroll
         for (int t = 0; t < 2; ++t) {
+            const Mix & mt = smix[wt + t];
 #pragma unroll
-            for (int i = 0; i < S; ++i) r[t][i] = POST ? post[t][i] * y[t] + (c[t][i] * in[t][0] + c[t][S + i] * in[t][1] + c[t][2 * S + i] * in[t][2] + c[t][3 * S + i] * in[t][3]) : in[t][i];
+            for (int i = 0; i < S; ++i) r[t][i] = POST ? mt.post[i] * y[t] + (mt.c[i] * in[t][0] + mt.c[S + i] * in[t][1] + mt.c[2 * S + i] * in[t][2] + mt.c[3 * S + i] * in[t][3]) : in[t][i];
             if (POST && t0 + t < a.n)
 #pragma unroll
                 for (int i = 0; i < S; ++i) a.R[((long long) (t0 + t) * S + i) * E + k * 32 + lane] = r[t][i];
@@ -225,7 +232,8 @@ __global__ void __launch_bounds__(256, 1) k_col(const Col a) {
         if (PRE) {
 #pragma unroll
             for (int t = 0; t < 2; ++t) {
-                const float v = pre[t][0] * r[t][0] + pre[t][1] * r[t][1] + pre[t][2] * r[t][2] + pre[t][3] * r[t][3];
+                const Mix & mt = smix[wt + t];
+                const float v = mt.pre[0] * r[t][0] + mt.pre[1] * r[t][1] + mt.pre[2] * r[t][2] + mt.pre[3] * r[t][3];
                 sx[t] += v * v; sr[t] += r[t][0] * r[t][0] + r[t][1] * r[t][1] + r[t][2] * r[t][2] + r[t][3] * r[t][3];
                 const float x = v * nw, d = fscale(warp_max(fabsf(x)));
                 if (t0 + t < a.n) {
@@ -418,11 +426,11 @@ __global__ void k_quant(const float * src, int nc, long long rows, int * dst, in
 }
 
 // ---- attention ----
-struct List { uint32_t * dl; int2 * na; const uint32_t * pk; int p0, n, pos0, lo, r; };
+struct List { uint32_t * dl; int2 * na; const uint32_t * pk; int p0, n, pos0, lo, r, win, rows; }; // win, rows: where the window and the compressed rows begin
 constexpr uint32_t NONE = ~0u;
 __global__ void k_lists(const List a) { // a query's rows: its window in the first 128 places, then the picked compressed ones. na: window rows, places
     const int q = blockIdx.x, p = a.p0 + q, lo = max(p - (WIN - 1), a.lo), nw = p - lo + 1, nv = a.r ? (p + 1) / a.r : 0, nk = min(nv, TOPK), n = nk ? WIN + nk : nw;
-    for (int i = threadIdx.x; i < P_CAP; i += blockDim.x) a.dl[q * P_CAP + i] = i < nw ? lo + i - a.pos0 + WIN : i < WIN || i >= n ? NONE : P_KWIN + (nv <= TOPK ? i - WIN : a.pk[q * TOPK + i - WIN]);
+    for (int i = threadIdx.x; i < P_CAP; i += blockDim.x) a.dl[q * P_CAP + i] = i < nw ? a.win + lo + i - a.pos0 + WIN : i < WIN || i >= n ? NONE : a.rows + (nv <= TOPK ? i - WIN : a.pk[q * TOPK + i - WIN]);
     if (threadIdx.x == 0) a.na[q] = make_int2(nw, n);
 }
 
@@ -522,18 +530,24 @@ __global__ void __launch_bounds__(128, 3) k_values(const Kv kv, const uint32_t *
     for (int c = 0; c * 128 < n; ++c) {
         __syncthreads();
 #pragma unroll
-        for (int g4 = 0; g4 < 8; ++g4) { // 4 x 4 bytes turned
-            const auto w = [&](int i) { const int4 & x = v[i][g4 >> 2]; return (uint32_t) ((g4 & 3) == 0 ? x.x : (g4 & 3) == 1 ? x.y : (g4 & 3) == 2 ? x.z : x.w); };
+        for (int g4 = 0; g4 < 8; ++g4) { // 4 x 4 bytes turned; branchless swizzle by dq eliminates 4-way smem bank conflicts
+            const int gg = g4 ^ (dq >> 1), flip = (dq & 1) << 1;
+            const auto w = [&](int i) {
+                const int4 & x = v[i][g4 >> 2];
+                const uint32_t lo = (g4 & 2) ? (uint32_t) x.z : (uint32_t) x.x, hi = (g4 & 2) ? (uint32_t) x.w : (uint32_t) x.y;
+                return (gg & 1) ? hi : lo;
+            };
             const uint32_t a = __byte_perm(w(0), w(1), 0x5140), b = __byte_perm(w(2), w(3), 0x5140), e = __byte_perm(w(0), w(1), 0x7362), f = __byte_perm(w(2), w(3), 0x7362);
-            int * o = xs + (dq * 32 + g4 * 4) * XS + rg;
-            o[0] = (int) __byte_perm(a, b, 0x5410); o[XS] = (int) __byte_perm(a, b, 0x7632); o[2 * XS] = (int) __byte_perm(e, f, 0x5410); o[3 * XS] = (int) __byte_perm(e, f, 0x7632);
+            const int r0 = (int) __byte_perm(a, b, 0x5410), r1 = (int) __byte_perm(a, b, 0x7632), r2 = (int) __byte_perm(e, f, 0x5410), r3 = (int) __byte_perm(e, f, 0x7632);
+            int * o = xs + (dq * 32 + gg * 4) * XS + rg;
+            o[(0 ^ flip) * XS] = flip ? r2 : r0; o[(1 ^ flip) * XS] = flip ? r3 : r1; o[(2 ^ flip) * XS] = flip ? r0 : r2; o[(3 ^ flip) * XS] = flip ? r1 : r3;
         }
 #pragma unroll
         for (int i = 0; i < NP; ++i) { const int j = tid + 128 * i; if (j < N_HEAD * 9) ((int4 *) ys)[j] = p[i]; }
         __syncthreads();
         if ((c + 1) * 128 < n) load(c + 1);
 #pragma unroll 1
-        for (int b = 0; b < 4; ++b) tile32<8, 8>(xs, XS, rl, ys, tl, b, false, acc);
+        for (int b = 0; b < 4; ++b) tile32<8, 8, 2>(xs, XS, rl, ys, tl, b, false, acc);
         if (c == 0) // that was the window
 #pragma unroll
             for (int r = 0; r < 8; ++r) { const float f = g[dd * 128 + rl + 8 * r];
@@ -547,9 +561,18 @@ __global__ void __launch_bounds__(128, 3) k_values(const Kv kv, const uint32_t *
 }
 
 // ---- the index search ----
-__global__ void __launch_bounds__(256, 1) k_score(const int * keys, const int * iq, const float * iw, float * out, int nk, int nq) { // 128 keys x 64 queries
+// keep (or nullptr): a bit for every 8 rows, kw words a query; the others' scores do not count
+__global__ void __launch_bounds__(256, 1) k_score(const int * keys, const int * iq, const float * iw, float * out, int nk, int nq, const uint32_t * keep, int kw) { // 128 keys x 64 queries
     __shared__ __align__(16) int xs[128 * D4], ys[64 * D4]; __shared__ float ws[64];
     const int tid = threadIdx.x, lane = tid & 31, warp = tid >> 5, k0 = blockIdx.x * 128, q0 = blockIdx.y * 64;
+    if (keep) {
+        const uint32_t m = tid < 64 && q0 + tid < nq ? ((keep[(q0 + tid) * kw + (k0 >> 8)] >> ((k0 >> 3) & 31)) & 0xFFFFu) : 0u;
+        if (!__syncthreads_or(m != 0u)) {
+            const int nk_t = min(128, nk - k0), nq_t = min(64, nq - q0);
+            for (int i = tid; i < nq_t * nk_t; i += 256) out[(long long) (q0 + i / nk_t) * nk + k0 + i % nk_t] = -INFINITY;
+            return;
+        }
+    }
     const int rl = (warp & 3) * 32 + (lane & 7), tl = (warp >> 2) * 32 + (lane >> 3);
 #pragma unroll
     for (int p = 0; p < 5; ++p) { const int i = tid + 256 * p; if (i < 128 * 9) ((int4 *) xs)[i] = k0 + i / 9 < nk ? ((const int4 *) (keys + (long long) (k0 + i / 9) * D4))[i % 9] : make_int4(0, 0, 0, 0); }
@@ -585,64 +608,97 @@ __global__ void __launch_bounds__(256, 1) k_score(const int * keys, const int * 
             for (int r = 0; r < 4; ++r) tot[r][t] = fmaf(g, fmaxf(0.f, dot[r][t]), tot[r][t]); }
     }
 #pragma unroll
-    for (int t = 0; t < 8; ++t) if (q0 + tl + 4 * t < nq)
+    for (int t = 0; t < 8; ++t) if (const long long q = q0 + tl + 4 * t; q < nq) {
+        const uint32_t in = keep ? keep[q * kw + (k0 >> 8)] >> (k0 >> 3 & 31) : ~0u; // the tile's 16 blocks of rows
 #pragma unroll
-        for (int r = 0; r < 4; ++r) if (k0 + rl + 8 * r < nk) out[(long long) (q0 + tl + 4 * t) * nk + k0 + rl + 8 * r] = tot[r][t];
+        for (int r = 0; r < 4; ++r) if (k0 + rl + 8 * r < nk) out[q * nk + k0 + rl + 8 * r] = in >> ((rl + 8 * r) >> 3) & 1 ? tot[r][t] : -INFINITY;
+    }
 }
 
-// The 512 best of the rows a query sees, exactly, lower row first among equals: the range that holds the last place is
-// narrowed by histograms until few enough candidates are left to rank. A block a query.
+// IEEE-754 order-preserving float -> uint32 key: NaN sorts below -inf, -0.0f matches +0.0f
+DEV uint32_t f_order(float f) {
+    if (!(f == f)) return 0u;
+    const uint32_t u = f == 0.f ? 0u : __float_as_uint(f);
+    return u ^ (u >> 31 ? ~0u : 0x80000000u);
+}
+
+// The 512 best of the rows a query sees, exactly, lower row first among equals: 3-pass radix (11, 11, 10 bits). A block a query.
 __global__ void k_select(const float * score, int nk, int p0, int r, uint32_t * out) {
-    constexpr int NB = 2048, CC = 1536; const int NT = blockDim.x;
-    __shared__ uint32_t hist[NB]; __shared__ float cv[CC]; __shared__ int ci[CC], wc[8], wd[8]; __shared__ float sf[2]; __shared__ int si[3]; // si: places left, candidates, bucket
-    const int tid = threadIdx.x, lane = tid & 31, warp = tid >> 5, q = blockIdx.x, n = min(nk, (p0 + q + 1) / r);
+    const int NT = blockDim.x, tid = threadIdx.x, lane = tid & 31, warp = tid >> 5, q = blockIdx.x, n = min(nk, (p0 + q + 1) / r);
     if (n <= TOPK) return;
+    __shared__ uint32_t hist[2048], sv[3]; __shared__ int wc[8], wd[8]; // sv: prefix/threshold, places left, early-done flag
     const float * const s = score + (long long) q * nk; out += q * TOPK;
-    float mn = INFINITY, mx = -INFINITY; __shared__ float lo8[8], hi8[8];
-    const auto range = [&](float a, float b, bool all, int bucket, float k) { // least and largest value of a bucket
-        float l = INFINITY, h = -INFINITY;
-        for (int i = tid; i < n; i += NT) { const float v = s[i]; if (all || (v >= a && v <= b && min(NB - 1, (int) ((v - a) * k)) == bucket)) { l = fminf(l, v); h = fmaxf(h, v); } }
-        l = -warp_max(-l); h = warp_max(h);
-        if (lane == 0) { lo8[warp] = l; hi8[warp] = h; }
-        __syncthreads();
-        for (int i = 0; i < NT / 32; ++i) { l = fminf(l, lo8[i]); h = fmaxf(h, hi8[i]); }
-        __syncthreads();
-        mn = l; mx = h;
-    };
-    range(0.f, 0.f, true, 0, 0.f);
-    int left = TOPK, cnt = n;
-    while (cnt > CC && mn < mx) {
-        const float a = mn, b = mx, k = (float) NB / (mx - mn);
-        for (int i = tid; i < NB; i += NT) hist[i] = 0;
-        __syncthreads();
-        for (int i = tid; i < n; i += NT) { const float v = s[i]; if (v >= a && v <= b) atomicAdd(&hist[min(NB - 1, (int) ((v - a) * k))], 1u); }
-        __syncthreads();
-        if (tid == 0) { int acc = 0, z = NB - 1; for (; z > 0 && acc + (int) hist[z] < left; --z) acc += hist[z]; si[0] = left - acc; si[1] = hist[z]; si[2] = z; }
-        __syncthreads();
-        left = si[0]; cnt = si[1]; const int z = si[2];
-        range(a, b, false, z, k);
-    }
-    // everything above the range, then the candidates in row order
-    if (tid == 0) { si[0] = 0; si[1] = 0; }
+    if (tid == 0) { sv[0] = 0; sv[1] = TOPK; sv[2] = 0; }
     __syncthreads();
-    int no = 0, nc = 0;
-    for (int i0 = 0; i0 < n; i0 += NT) {
-        const int i = i0 + tid; const float v = i < n ? s[i] : -INFINITY; const bool g = i < n && v > mx, c = i < n && v >= mn && v <= mx;
-        const uint32_t bg = __ballot_sync(~0u, g), bc = __ballot_sync(~0u, c), below = (1u << lane) - 1;
-        if (lane == 0) { wc[warp] = __popc(bg); wd[warp] = __popc(bc); }
+    for (int pass = 0; pass < 3; ++pass) {
+        if (sv[2]) break;
+        const int sh = pass == 0 ? 21 : pass == 1 ? 10 : 0, bins = pass == 2 ? 1024 : 2048;
+        const uint32_t pref = sv[0], known = pass == 0 ? 0u : ~0u << (pass == 1 ? 21 : 10);
+        for (int i = tid; i < bins; i += NT) hist[i] = 0;
         __syncthreads();
-        int og = no + __popc(bg & below), oc = nc + __popc(bc & below), tg = 0, tc = 0;
-        for (int z = 0; z < NT / 32; ++z) { if (z < warp) { og += wc[z]; oc += wd[z]; } tg += wc[z]; tc += wd[z]; }
-        if (g && og < TOPK) out[og] = i;
-        if (c && oc < CC) { cv[oc] = v; ci[oc] = i; }
-        no += tg; nc += tc;
+        for (int i = tid; i < n; i += NT) { const uint32_t u = f_order(s[i]); if ((u & known) == pref) atomicAdd(&hist[(u >> sh) & (bins - 1)], 1u); }
+        __syncthreads();
+        if (tid == 0) {
+            int b = bins - 1;
+            for (; b > 0 && hist[b] < sv[1]; --b) sv[1] -= hist[b];
+            sv[0] = pref | ((uint32_t) b << sh);
+            if (hist[b] == sv[1]) { sv[1] = 0; sv[2] = 1; }
+        }
         __syncthreads();
     }
-    nc = min(nc, CC);
-    for (int i = tid; i < nc; i += NT) {
-        int rank = 0; const float v = cv[i];
-        if (mn < mx) { for (int j = 0; j < nc; ++j) rank += cv[j] > v || (cv[j] == v && j < i); } else rank = i;
-        if (rank < left && no + rank < TOPK) out[no + rank] = ci[i];
+    const uint32_t last = sv[0]; const int ties = (int) sv[1]; const bool done = sv[2] != 0;
+    const uint32_t below = (1u << lane) - 1;
+    int no = 0, ne = 0;
+    for (int i0 = 0; i0 < n; i0 += NT) {
+        const int i = i0 + tid;
+        const uint32_t u = i < n ? f_order(s[i]) : 0u;
+        const bool gt = i < n && (done ? u >= last : u > last);
+        const bool eq = i < n && !done && u == last;
+        const uint32_t be = __ballot_sync(~0u, eq);
+        if (lane == 0) wd[warp] = __popc(be);
+        __syncthreads();
+        int pe = ne + __popc(be & below), te = 0;
+        for (int z = 0; z < NT / 32; ++z) { if (z < warp) pe += wd[z]; te += wd[z]; }
+        const bool take = gt || (eq && pe < ties);
+        const uint32_t bt = __ballot_sync(~0u, take);
+        if (lane == 0) wc[warp] = __popc(bt);
+        __syncthreads();
+        int po = no + __popc(bt & below), to = 0;
+        for (int z = 0; z < NT / 32; ++z) { if (z < warp) po += wc[z]; to += wc[z]; }
+        if (take && po < TOPK) out[po] = (uint32_t) i;
+        no += to; ne += te;
+        __syncthreads();
+    }
+}
+
+// The CAND_BLOCKS blocks of 8 rows with the best row by CAND_LAYER's scores, and the newest one: what the index layers after it
+// search. By radix, 11, 11 and 10 bits of the last place's score. A block of 256 threads a query; the scores are lost
+__global__ void k_keep(float * score, int nk, int p0, uint32_t * keep, int kw) {
+    static_assert(CAND_SIZE == 8);
+    __shared__ uint32_t hist[2048], sv[3]; const int NT = blockDim.x, tid = threadIdx.x, q = blockIdx.x, nb = (p0 + q + CAND_SIZE) / CAND_SIZE; // sv: the bits found so far, places left, places taken by equals
+    float * const s = score + (long long) q * nk; keep += (long long) q * kw;
+    const bool all = nb <= CAND_BLOCKS;
+    for (int i0 = 0; i0 < nb && !all; i0 += NT) { // a block's best row, written over rows that were read before
+        const int i = i0 + tid; float m = -INFINITY; if (i < nb - 1) for (int r = 0; r < 8; ++r) m = fmaxf(m, s[8 * i + r]);
+        __syncthreads();
+        if (i < nb) s[i] = i == nb - 1 ? INFINITY : m;
+    }
+    if (tid == 0) { sv[0] = 0; sv[1] = CAND_BLOCKS; sv[2] = 0; }
+    __syncthreads();
+    for (int pass = 0; pass < 3 && !all; ++pass) {
+        const int sh = pass == 0 ? 21 : pass == 1 ? 10 : 0, bins = pass == 2 ? 1024 : 2048; const uint32_t pref = sv[0], known = pass == 0 ? 0 : ~0u << (pass == 1 ? 21 : 10);
+        __syncthreads();
+        for (int i = tid; i < bins; i += NT) hist[i] = 0;
+        __syncthreads();
+        for (int i = tid; i < nb; i += NT) { const uint32_t u = f_order(s[i]); if ((u & known) == pref) atomicAdd(&hist[(u >> sh) & (bins - 1)], 1u); }
+        __syncthreads();
+        if (tid == 0) { int b = bins - 1; for (; b > 0 && hist[b] < sv[1]; --b) sv[1] -= hist[b]; sv[0] = pref | (uint32_t) b << sh; }
+        __syncthreads();
+    }
+    const uint32_t last = sv[0], left = sv[1];
+    for (int i = tid; i < 32 * kw; i += NT) { // a warp makes a word
+        bool in = i < nb; if (in && !all) { const uint32_t u = f_order(s[i]); in = u > last || (u == last && atomicAdd(&sv[2], 1u) < left); }
+        const uint32_t bits = __ballot_sync(~0u, in); if ((tid & 31) == 0) keep[i >> 5] = bits;
     }
 }
 
@@ -778,9 +834,9 @@ __global__ void __launch_bounds__(256, 2) k_vatt(const VAtt a) {
     const int4 * const Q = (const int4 *) (a.qv + ((long long) h * a.np + q0) * 16), * const K = (const int4 *) (a.kv + (long long) h * a.np * 16), * const V = (const int4 *) (a.vt + (long long) h * tiles * 64 * D4);
     const float * const Ks = a.ks + (long long) h * a.np * 2;
     ((int4 *) qq)[tid] = Q[tid]; ((int4 *) qq)[tid + NT] = Q[tid + NT]; qd[tid] = a.qs[((long long) h * a.np + q0) * 2 + tid];
-    float o[R][T], sum[T];
+    float o[R][T], sum[T], mx[T];
 #pragma unroll
-    for (int t = 0; t < T; ++t) { sum[t] = 0.f;
+    for (int t = 0; t < T; ++t) { sum[t] = 0.f; mx[t] = -INFINITY;
 #pragma unroll
         for (int r = 0; r < R; ++r) o[r][t] = 0.f; }
     for (int j = 0; j < tiles; ++j) {
@@ -818,16 +874,29 @@ __global__ void __launch_bounds__(256, 2) k_vatt(const VAtt a) {
             }
 #pragma unroll
             for (int t = 0; t < T; ++t) {
-                const auto w = [&](int r) { return r * 8 < left ? __expf(s[r][t]) : 0.f; }; // rows after the last patch have no weight
-                const float4 v = make_float4(w(0), w(1), w(2), w(3)); float m = fmaxf(fmaxf(v.x, v.y), fmaxf(v.z, v.w));
+                const float s0 = 0 < left ? s[0][t] : -INFINITY, s1 = 8 < left ? s[1][t] : -INFINITY, s2 = 16 < left ? s[2][t] : -INFINITY, s3 = 24 < left ? s[3][t] : -INFINITY;
+                float smax = fmaxf(fmaxf(s0, s1), fmaxf(s2, s3));
 #pragma unroll
-                for (int e = 1; e < 8; e <<= 1) m = fmaxf(m, __shfl_xor_sync(~0u, m, e));
-                const float d = __uint_as_float((__float_as_uint(m * (1.f / 255.f)) + 3) & ~3u); const int x = pack4(v, d > 0.f ? 1.f / d : 0.f) ^ 0x80808080; int * const P = pp + (tl + 4 * t) * D4;
-                P[4 + 8 * c + rl] = x; if (rl == 0) ((float *) P)[c] = d;
-                sum[t] = fmaf(d, (float) __dp4a(x, 0x01010101, 512), sum[t]);
+                for (int e = 1; e < 8; e <<= 1) smax = fmaxf(smax, __shfl_xor_sync(~0u, smax, e));
+                const bool ok = smax > -INFINITY;
+                const float4 v = ok ? make_float4(0 < left ? __expf(s0 - smax) : 0.f, 8 < left ? __expf(s1 - smax) : 0.f, 16 < left ? __expf(s2 - smax) : 0.f, 24 < left ? __expf(s3 - smax) : 0.f) : make_float4(0.f, 0.f, 0.f, 0.f);
+                const int x = pack4(v, ok ? 255.f : 0.f) ^ 0x80808080; int * const P = pp + (tl + 4 * t) * D4;
+                P[4 + 8 * c + rl] = x; if (rl == 0) ((float *) P)[c] = smax;
             }
         }
         __syncthreads();
+#pragma unroll
+        for (int t = 0; t < T; ++t) {
+            const float * pm = (const float *) (pp + (tl + 4 * t) * D4);
+            const float m_new = fmaxf(mx[t], fmaxf(fmaxf(pm[0], pm[1]), fmaxf(pm[2], pm[3])));
+            if (m_new > mx[t] && mx[t] > -INFINITY) {
+                const float sc = __expf(mx[t] - m_new);
+                sum[t] *= sc;
+#pragma unroll
+                for (int r = 0; r < R; ++r) o[r][t] *= sc;
+            }
+            mx[t] = m_new;
+        }
 #pragma unroll 1
         for (int b = 0; b < 4; ++b) {
             int4 x0[R], x1[R]; float sx[R]; int seed[R];
@@ -839,7 +908,9 @@ __global__ void __launch_bounds__(256, 2) k_vatt(const VAtt a) {
             }
 #pragma unroll
             for (int t = 0; t < T; ++t) {
-                const int * p = pp + (tl + 4 * t) * D4; const int4 y0 = *(const int4 *) (p + 4 + 8 * b), y1 = *(const int4 *) (p + 8 + 8 * b); const float dy = __int_as_float(p[b]);
+                const int * p = pp + (tl + 4 * t) * D4; const int4 y0 = *(const int4 *) (p + 4 + 8 * b), y1 = *(const int4 *) (p + 8 + 8 * b);
+                const float mb = __int_as_float(p[b]), dy = mb > -INFINITY ? __expf(mb - mx[t]) * (1.f / 255.f) : 0.f;
+                sum[t] = fmaf(dy, (float) __dp4a(p[4 + 8 * b + rl], 0x01010101, 512), sum[t]);
 #pragma unroll
                 for (int r = 0; r < R; ++r) {
                     int v = seed[r];
@@ -851,17 +922,12 @@ __global__ void __launch_bounds__(256, 2) k_vatt(const VAtt a) {
         }
     }
 #pragma unroll
-    for (int t = 0; t < T; ++t)
-#pragma unroll
-        for (int e = 1; e < 8; e <<= 1) sum[t] += __shfl_xor_sync(~0u, sum[t], e);
-    __syncthreads();
-#pragma unroll
-    for (int t = 0; t < T; ++t) if (rl == 0) kd[(warp & 1) * 128 + tl + 4 * t] = sum[t];
-    __syncthreads();
-#pragma unroll
     for (int t = 0; t < T; ++t) {
+        float st = sum[t];
+#pragma unroll
+        for (int e = 1; e < 8; e <<= 1) st += __shfl_xor_sync(~0u, st, e);
         const int q = tl + 4 * t; if (q0 + q >= a.n) continue;
-        const float k = 1.f / (kd[q] + kd[128 + q]);
+        const float k = 1.f / st;
 #pragma unroll
         for (int r = 0; r < R; ++r) a.out[(long long) (q0 + q) * V_W + h * 64 + (warp & 1) * 32 + rl + 8 * r] = o[r][t] * k;
     }
@@ -903,22 +969,23 @@ __global__ void k_out(const float4 * src, float4 * dst, int n) { for (int i = bl
 
 namespace rx {
 
-struct WaveBuf { float * R, * y, * yc; int * xq; Mix * mix[2]; int cur; uint32_t * pk; int * ptok; float * pwt; };
+struct WaveBuf { float * R, * y, * yc; int * xq; Mix * mix[2]; int cur; uint32_t * pk, * keep; int * ptok; float * pwt; };
 struct PGpu {
-    Gpu * g; char * block; size_t bytes, off = 0;           // the weight block; the workspace is [off, bytes)
+    Gpu * g; char * block; size_t bytes, off = 0, used = 0; // the weight block; the workspace is [off, bytes)
     PgConf c{};
     cudaStream_t st{}, fill{}, wst{};                       // work; experts and the host's results; dense weights
     WaveBuf w[2], home[2]; int skip = 0;                    // as they are now, as laid out; tokens dropped since the queries were made
     char * att = nullptr, * ffn = nullptr, * eng = nullptr, * ring = nullptr;
     float * fo = nullptr, * qf = nullptr, * s = nullptr, * oa = nullptr, * ropes = nullptr, * pend = nullptr, * iw = nullptr, * sc = nullptr;
     int * qr = nullptr, * a8 = nullptr, * q8 = nullptr, * oa8 = nullptr, * keys = nullptr, * p8 = nullptr; int2 * na = nullptr; uint32_t * dl = nullptr; float * dims = nullptr;
-    Kv kv{}, keep{}; int sq = 64, slots = 0;
+    Kv kv{}, keep{}; int sq = 64, slots = 0, kw = 0;        // kw: words a query of w.keep, 0: the conversation is too short for it
     int64_t rope0 = 0; bool picked[2] = {};
     PAtt al{}; const PFfn fl = p_ffn();
-    cudaEvent_t ev_y{}, ev_back{}; struct Way { cudaEvent_t used, begin, ready, old[3]; // old: the trip before, for its times
-        std::atomic<bool> live{false}; bool fresh = false; } way[3]; // attention, feed forward, Engram
-    static constexpr int NM = 4096; cudaEvent_t mark[NM] = {}; int marks = 0;
-    cudaEvent_t slot_ev[512] = {}, ring_ev[256] = {}; bool back = false;
+    cudaEvent_t ev_y{}, ev_back{}, ev_early[2]{}; struct Way { cudaEvent_t used, begin, ready, old[3]; // old: the trip before, for its times
+        bool live = false, fresh = false; } way[3];         // attention, feed forward, Engram
+    std::mutex way_mu;
+    static constexpr int NM = 4096; cudaEvent_t mark[NM] = {}; unsigned marks = 0;
+    cudaEvent_t slot_ev[512] = {}, ring_ev[256] = {}; bool back = false, rest_half[2] = {};
     size_t low = ~(size_t) 0; struct Pic { char * wt; float * R, * y, * fo, * qs, * ks, * turns; int * act, * qv, * kv, * vt; int vh, vw, n, np; } pic{}; // low: where the pictures since the last pg_end began
     bool prof = false; struct Lap { cudaEvent_t e; int kind; }; std::vector<Lap> laps; size_t nlap = 0;
 };
@@ -943,9 +1010,9 @@ void pg_prof_print(PGpu * p) {
 }
 
 PGpu * pg_open(Gpu * g, size_t bytes, const char ** err) {
-    PGpu * p = new PGpu; p->g = g; p->block = gpu_block(g); p->bytes = bytes;
+    PGpu * p = new PGpu; p->g = g; p->block = gpu_block(g); p->bytes = bytes; p->off = bytes;
     for (cudaStream_t * s : {&p->st, &p->fill, &p->wst}) if (cudaStreamCreateWithFlags(s, cudaStreamNonBlocking) != cudaSuccess) { *err = "no stream"; delete p; return nullptr; }
-    for (cudaEvent_t * e : {&p->ev_y, &p->ev_back, }) OK(cudaEventCreateWithFlags(e, cudaEventDisableTiming));
+    for (cudaEvent_t * e : {&p->ev_y, &p->ev_back, &p->ev_early[0], &p->ev_early[1]}) OK(cudaEventCreateWithFlags(e, cudaEventDisableTiming));
     for (auto & w : p->way) for (cudaEvent_t * e : {&w.used, &w.begin, &w.ready, w.old, w.old + 1, w.old + 2}) OK(cudaEventCreate(e));
     for (auto & e : p->mark) OK(cudaEventCreate(&e));
     for (auto & e : p->slot_ev) OK(cudaEventCreateWithFlags(&e, cudaEventDisableTiming));
@@ -958,20 +1025,21 @@ void pg_bind(PGpu *) { OK(cudaSetDevice(0)); }
 int pg_begin(PGpu * p, const PgConf & c) {
     gpu_stop(p->g); pg_ready(p);
     p->c = c; p->sq = 64; while (p->sq < 1024 && (size_t) p->sq * 2 * (size_t) c.keys * 4 <= (size_t) 32 << 20) p->sq *= 2;
+    p->kw = c.keys > CAND_ALL ? (c.keys / CAND_SIZE + 32) / 32 : 0;
     char * base = nullptr; size_t at = 0;
     const size_t n = (size_t) c.n, kr = (size_t) P_KWIN + (size_t) c.rows;
     const auto lay = [&] {
         at = 0; const auto get = [&](auto *& q, size_t b) { q = (std::remove_reference_t<decltype(q)>) (base + at); at += p_pad(b); };
         for (int i = 0; i < c.waves; ++i) {
             WaveBuf & w = p->w[i];
-            get(w.R, n * S * E * 4); get(w.y, n * E * 4); get(w.yc, n * E * 4); get(w.xq, n * d4_row(E)); get(w.mix[0], n * sizeof(Mix)); get(w.mix[1], n * sizeof(Mix)); get(w.pk, n * TOPK * 4); get(w.ptok, n * N_USED * 4); get(w.pwt, n * N_USED * 4);
+            get(w.R, n * S * E * 4); get(w.y, n * E * 4); get(w.yc, n * E * 4); get(w.xq, n * d4_row(E)); get(w.mix[0], n * sizeof(Mix)); get(w.mix[1], n * sizeof(Mix)); get(w.pk, n * TOPK * 4); get(w.keep, n * (size_t) p->kw * 4); get(w.ptok, n * N_USED * 4); get(w.pwt, n * N_USED * 4);
         }
         size_t am = 0; for (int l = 0; l < N_LAYER; ++l) am = am > p_att(l).size ? am : p_att(l).size;
         get(p->att, am); get(p->ffn, p->fl.size); if (c.engram) get(p->eng, P_ENG);
         get(p->fo, n * 2 * FF * 4); get(p->qr, n * d4_row(QR)); get(p->a8, n * IDX_H * D4 * 4); get(p->iw, n * IDX_H * 4);
         const size_t q = (size_t) (c.n < P_CH ? c.n : P_CH);
         get(p->qf, q * N_HEAD * D * 4); get(p->q8, q * N_HEAD * d4_row(D)); get(p->s, q * N_HEAD * P_CAP * 4); get(p->oa, q * N_GRP * GRP_OUT * 4); get(p->oa8, q * d4_row(N_GRP * GRP_OUT)); get(p->dl, q * P_CAP * 4); get(p->na, q * 8); get(p->p8, q * N_HEAD * (P_CAP / 128) * D4 * 4); get(p->dims, (size_t) N_LAYER * D * 4);
-        get(p->ropes, (2 * n + 1) * 2 * ROT * 4); get(p->pend, 2 * D * 4);
+        get(p->ropes, (2 * n + N_LANE) * 2 * ROT * 4); get(p->pend, N_LANE * 2 * D * 4);
         get(p->kv.k, kr * d4_row(D)); get(p->kv.v, kr * D); get(p->kv.s, kr * 4);
         get(p->keep.k, (size_t) N_LAYER * WIN * d4_row(D)); get(p->keep.v, (size_t) N_LAYER * WIN * D); get(p->keep.s, (size_t) N_LAYER * WIN * 4);
         get(p->keys, (size_t) c.keys * D4 * 4); get(p->sc, (size_t) p->sq * (size_t) c.keys * 4);
@@ -979,26 +1047,51 @@ int pg_begin(PGpu * p, const PgConf & c) {
     };
     lay();
     if (at > p->bytes) return -1;
-    p->slots = (int) ((p->bytes - at) / P_SLOT); if (p->slots > c.slots) p->slots = c.slots;
+    p->slots = (int) ((p->bytes - at) / P_SLOT); if (p->slots > c.slots) p->slots = c.slots; if (p->slots > 512) p->slots = 512;
     p->slots &= ~1;
-    p->off = (p->bytes - at - (size_t) p->slots * P_SLOT) & ~(size_t) 4095; base = p->block + p->off;
+    p->off = (p->bytes - at - (size_t) p->slots * P_SLOT) & ~(size_t) 4095; p->used = p->bytes - p->off; base = p->block + p->off;
+    p->rest_half[0] = p->rest_half[1] = false;
     lay();
     for (int i = 0; i < 2; ++i) { p->w[i].cur = 0; p->home[i] = p->w[i]; }
     OK(cudaMemcpyAsync(p->dims, c.dims, (size_t) N_LAYER * D * 4, cudaMemcpyHostToDevice, p->st));
-    for (auto & w : p->way) { w.live = false; w.fresh = false; }
+    { std::lock_guard<std::mutex> lk(p->way_mu); for (auto & w : p->way) { w.live = false; w.fresh = false; } }
     return p->slots;
 }
-size_t pg_used(PGpu * p) { return p->bytes - p->off; }
+size_t pg_used(PGpu * p) { return p->used; }
+void pg_restore_half(PGpu * p, int half) {
+    const int H = p->slots / 2;
+    if (half < 0 || half > 1 || H < 1 || !p->ring || p->rest_half[half]) return;
+    const size_t ring_off = (size_t) (p->ring - p->block);
+    const size_t r_lo = ring_off + (size_t) half * (size_t) H * P_SLOT, r_hi = r_lo + (size_t) H * P_SLOT;
+    if (r_hi > p->bytes) return;
+    for (const cudaStream_t s : {p->st, p->fill}) { OK(cudaEventRecord(p->ev_early[half], s)); OK(cudaStreamWaitEvent(p->wst, p->ev_early[half], 0)); } // its last readers, and copies still on their way into it
+    const size_t step = (size_t) 16 << 20;
+    for (size_t o = r_lo; o < r_hi; o += step) OK(cudaMemcpyAsync(p->block + o, gpu_image(p->g) + o, r_hi - o < step ? r_hi - o : step, cudaMemcpyHostToDevice, p->wst));
+    p->rest_half[half] = true;
+}
 void pg_end(PGpu * p) {
     OK(cudaStreamSynchronize(p->st)); OK(cudaStreamSynchronize(p->fill));
-    const size_t step = (size_t) 32 << 20;
-    for (size_t o = p->off < p->low ? p->off : p->low; o < p->bytes; o += step) OK(cudaMemcpyAsync(p->block + o, gpu_image(p->g) + o, p->bytes - o < step ? p->bytes - o : step, cudaMemcpyHostToDevice, p->wst));
-    OK(cudaEventRecord(p->ev_back, p->wst)); p->back = true; p->low = ~(size_t) 0;
+    const size_t step = (size_t) 32 << 20, lo = p->off < p->low ? p->off : p->low;
+    p->used = lo < p->bytes ? p->bytes - lo : 0;
+    const auto copy_range = [&](size_t a, size_t b) {
+        for (size_t o = a; o < b; o += step) OK(cudaMemcpyAsync(p->block + o, gpu_image(p->g) + o, b - o < step ? b - o : step, cudaMemcpyHostToDevice, p->wst));
+    };
+    const int H = p->slots / 2;
+    if ((p->rest_half[0] || p->rest_half[1]) && p->ring && H > 0) {
+        const size_t ring_off = (size_t) (p->ring - p->block), r_end = ring_off + (size_t) (2 * H) * P_SLOT;
+        if (lo < ring_off) copy_range(lo, ring_off);
+        for (int h = 0; h < 2; ++h) if (!p->rest_half[h]) copy_range(ring_off + (size_t) h * (size_t) H * P_SLOT, ring_off + (size_t) (h + 1) * (size_t) H * P_SLOT);
+        if (r_end < p->bytes) copy_range(r_end, p->bytes);
+    } else {
+        copy_range(lo, p->bytes);
+    }
+    OK(cudaEventRecord(p->ev_back, p->wst)); p->back = true; p->off = p->bytes; p->low = ~(size_t) 0; p->rest_half[0] = p->rest_half[1] = false;
 }
 void pg_ready(PGpu * p) { if (p->back) { OK(cudaEventSynchronize(p->ev_back)); p->back = false; } }
 
 // ---- weights ----
 static void send(PGpu * p, int i, char * dst, const char * src, size_t n) {
+    std::lock_guard<std::mutex> lk(p->way_mu);
     PGpu::Way & w = p->way[i];
     w.live = false; std::swap(w.used, w.old[0]); std::swap(w.begin, w.old[1]); std::swap(w.ready, w.old[2]); OK(cudaEventRecord(w.used, p->st)); OK(cudaStreamWaitEvent(p->wst, w.used, 0)); OK(cudaEventRecord(w.begin, p->wst));
     for (size_t o = 0, step = (size_t) 8 << 20; o < n; o += step) OK(cudaMemcpyAsync(dst + o, src + o, n - o < step ? n - o : step, cudaMemcpyHostToDevice, p->wst));
@@ -1008,11 +1101,12 @@ void pg_att_weights(PGpu * p, const char * src, size_t n) { send(p, 0, p->att, s
 void pg_ffn_weights(PGpu * p, const char * src, size_t n) { send(p, 1, p->ffn, src, n); }
 void pg_eng_weights(PGpu * p, const char * src, size_t n) { send(p, 2, p->eng, src, n); }
 bool pg_weights_move(PGpu * p) {
+    std::lock_guard<std::mutex> lk(p->way_mu);
     for (auto & w : p->way) if (w.live) { if (cudaEventQuery(w.ready) == cudaSuccess) w.live = false; else if (cudaEventQuery(w.used) == cudaSuccess) return true; }
     return false;
 }
-void pg_way(PGpu * p, int i, float * t) { cudaEventElapsedTime(t, p->way[i].old[0], p->way[i].old[1]); cudaEventElapsedTime(t + 1, p->way[i].old[1], p->way[i].old[2]); }
-static void await(PGpu * p, int i) { if (p->way[i].fresh) { OK(cudaStreamWaitEvent(p->st, p->way[i].ready, 0)); p->way[i].fresh = false; } }
+void pg_way(PGpu * p, int i, float * t) { std::lock_guard<std::mutex> lk(p->way_mu); cudaEventElapsedTime(t, p->way[i].old[0], p->way[i].old[1]); cudaEventElapsedTime(t + 1, p->way[i].old[1], p->way[i].old[2]); }
+static void await(PGpu * p, int i) { std::lock_guard<std::mutex> lk(p->way_mu); if (p->way[i].fresh) { OK(cudaStreamWaitEvent(p->st, p->way[i].ready, 0)); p->way[i].fresh = false; } }
 
 // ---- products ----
 template <int F, int R, int T, int WR, int WT, int MINB> static void tiles(PGpu * p, Mul m, int nz, int t0, int n) {
@@ -1037,8 +1131,8 @@ static unsigned warps8(long long n) { return (unsigned) ((n + 7) / 8); } // bloc
 void pg_ropes(PGpu * p, int64_t pos0, int n) { p->rope0 = pos0; RUN(k_ropes, n, 64, p->ropes, (long long) pos0); }
 static const float * rope(PGpu * p, int64_t pos) { return p->ropes + (pos - p->rope0) * 2 * ROT; }
 void pg_embed(PGpu * p, const PWaveIn & w, const uint16_t * e) { WaveBuf & b = p->w[w.w]; b.cur = 0; RUN(k_embed, w.n, 256, on(e), b.R, b.mix[0], w.n); }
-static void ahead(WaveBuf & b, int n) { b.R += (size_t) n * S * E; b.y += (size_t) n * E; b.xq += (size_t) n * (E / 128) * D4; b.mix[0] += n; b.mix[1] += n; b.pk += (size_t) n * TOPK; }
-void pg_drop(PGpu * p, int w, int n) { ahead(p->w[w], n); p->skip = n; }
+static void ahead(WaveBuf & b, int n, int kw) { b.R += (size_t) n * S * E; b.y += (size_t) n * E; b.xq += (size_t) n * (E / 128) * D4; b.mix[0] += n; b.mix[1] += n; b.pk += (size_t) n * TOPK; b.keep += (size_t) n * (size_t) kw; }
+void pg_drop(PGpu * p, int w, int n) { ahead(p->w[w], n, p->kw); p->skip = n; }
 bool pg_relay(PGpu * p, int to, int a, int from, int m) {
     WaveBuf & t = p->w[to], & f = p->w[from], h = p->home[to];
     if (a && t.R - h.R < (ptrdiff_t) a * S * E) return false;
@@ -1048,9 +1142,10 @@ bool pg_relay(PGpu * p, int to, int a, int from, int m) {
         OK(cudaMemcpyAsync(h.xq + (size_t) at * (E / 128) * D4, s.xq, (size_t) n * d4_row(E), cudaMemcpyDeviceToDevice, p->st));
         OK(cudaMemcpyAsync(h.mix[0] + at, s.mix[s.cur], (size_t) n * sizeof(Mix), cudaMemcpyDeviceToDevice, p->st));
         OK(cudaMemcpyAsync(h.pk + (size_t) at * TOPK, s.pk, (size_t) n * TOPK * 4, cudaMemcpyDeviceToDevice, p->st)); // the index search of an earlier layer still holds
+        if (p->kw) OK(cudaMemcpyAsync(h.keep + (size_t) at * (size_t) p->kw, s.keep, (size_t) n * (size_t) p->kw * 4, cudaMemcpyDeviceToDevice, p->st));
     };
     copy(t, a, 0); copy(f, m, a);
-    h.cur = 0; t = h; ahead(f, m);
+    h.cur = 0; t = h; ahead(f, m, p->kw);
     return true;
 }
 void pg_window(PGpu * p, int l, int n, const int16_t * rows, int ring, int64_t pos, const float * d) {
@@ -1084,7 +1179,9 @@ void pg_engram(PGpu * p, const PWaveIn & w, const int * acts, const uint8_t * im
     await(p, 2);
     const int step = NG_IN / 128 * D4;
     RUN(k_out, 64, 256, (const float4 *) on(acts), (float4 *) p->fo, w.n * step / 4);
-    const int most = (int) ((size_t) (w.n < P_CH ? w.n : P_CH) * N_HEAD * P_CAP / ((S + 1) * E)) & ~127; const int ch = most > 0 ? most : 1; // what the score buffer holds
+    const int q = p->c.n < P_CH ? p->c.n : P_CH;
+    const int cap = (int) ((size_t) q * N_HEAD * P_CAP / ((S + 1) * E));
+    const int ch = cap >= w.n ? w.n : (cap >= 128 ? (cap & ~127) : (cap > 0 ? cap : 1)); // what the score buffer holds
     for (int t = 0; t < w.n; t += ch) {
         const int n = w.n - t < ch ? w.n - t : ch;
         mul<0>(p, dense(p->eng + p_pad((size_t) S * E * 4), (S + 1) * E, NG_IN, (const int *) p->fo + (size_t) t * step, step, n, p->s, (S + 1) * E));
@@ -1129,20 +1226,23 @@ void pg_pick(PGpu * p, const PWaveIn & w, int l) {
     for (int t = 0; t < w.n; t += p->sq) {
         const int n = w.n - t < p->sq ? w.n - t : p->sq;
         if ((w.p0 + t + n) / r <= TOPK) continue;
-        RUN(k_score, dim3((unsigned) (nk + 127) / 128, (unsigned) (n + 63) / 64), 256, p->keys, p->a8 + (size_t) t * IDX_H * D4, p->iw + (p->skip + t) * IDX_H, p->sc, nk, n);
+        uint32_t * const keep = b.keep + (size_t) t * (size_t) p->kw;
+        RUN(k_score, dim3((unsigned) (nk + 127) / 128, (unsigned) (n + 63) / 64), 256, p->keys, p->a8 + (size_t) t * IDX_H * D4, p->iw + (p->skip + t) * IDX_H, p->sc, nk, n, p->kw && l > CAND_LAYER ? keep : nullptr, p->kw);
         RUN(k_select, n, 256, p->sc, nk, w.p0 + t, r, b.pk + (size_t) t * TOPK);
+        if (p->kw && l == CAND_LAYER) RUN(k_keep, n, 256, p->sc, nk, w.p0 + t, keep, p->kw);
     }
     lap(p, L_PICK);
 }
 
-void pg_attend(PGpu * p, const PWaveIn & w, int l, int lo) {
-    const PAtt & a = p->al; WaveBuf & b = p->w[w.w]; const int r = ratio(l), kind = yarn_layer(l);
-    for (int t = 0; t < w.n; t += P_CH) {
-        const int n = w.n - t < P_CH ? w.n - t : P_CH, p0 = w.p0 + t; const float * rp = rope(p, p0);
+// tokens t0 .. t0+wn-1 of the wave, at positions wp0 ..; ropes: of the first one
+static void attend(PGpu * p, WaveBuf & b, int l, int lo, int t0, int wn, int wp0, int pos0, int win, int rows, const float * ropes) {
+    const PAtt & a = p->al; const int r = ratio(l), kind = yarn_layer(l);
+    for (int t = t0; t < t0 + wn; t += P_CH) {
+        const int n = t0 + wn - t < P_CH ? t0 + wn - t : P_CH, p0 = wp0 + t - t0; const float * rp = ropes + (size_t) (t - t0) * 2 * ROT;
         mul<0>(p, dense(p->att + a.qb, N_HEAD * D, QR, p->qr + (size_t) (p->skip + t) * (QR / 128 * D4), QR / 128 * D4, n, p->qf, N_HEAD * D));
         RUN(k_quant, warps8((long long) n * N_HEAD * 4), 256, p->qf, 4, (long long) n * N_HEAD, p->q8, D, rp, N_HEAD * 4, kind, 0.04419417382415922f, false); // 1 / sqrt(512)
         lap(p, L_QB);
-        const List li{p->dl, p->na, b.pk + (size_t) t * TOPK, p0, n, w.pos0, lo, r};
+        const List li{p->dl, p->na, b.pk + (size_t) t * TOPK, p0, n, pos0, lo, r, win, rows};
         RUN(k_lists, n, 128, li);
         RUN(k_scores, n, 128, p->kv.k, p->dl, p->na, p->q8, p->s); lap(p, L_KQ);
         RUN(k_softmax, dim3(N_HEAD / 8, (unsigned) n), 256, p->s, p->dl, p->na, p->kv.s, (const float *) (p->att + a.sink), p->p8); lap(p, L_SOFT);
@@ -1154,6 +1254,69 @@ void pg_attend(PGpu * p, const PWaveIn & w, int l, int lo) {
         mul<0>(p, dense(p->att + a.wob, E, N_GRP * GRP_OUT, p->oa8, N_GRP * GRP_OUT / 128 * D4, n, b.y + (size_t) t * E, E)); lap(p, L_WOB);
     }
 }
+void pg_attend(PGpu * p, const PWaveIn & w, int l, int lo) { attend(p, p->w[w.w], l, lo, 0, w.n, w.p0, w.pos0, 0, P_KWIN, rope(p, w.p0)); }
+
+// ---- waves of several chats ----
+static const float * srope(PGpu * p, const PSeg & s) { return p->ropes + (size_t) (s.rope + 1) * 2 * ROT; } // of its first token; the one before it is there too
+static Kv krows(PGpu * p, int at) { return Kv{p->kv.k + (size_t) at * 4 * D4, p->kv.v + (size_t) at * D, p->kv.s + at}; }
+void pgs_ropes(PGpu * p, const PSeg & s) { RUN(k_ropes, s.n + 1, 64, p->ropes + (size_t) s.rope * 2 * ROT, (long long) s.p0 - 1); }
+void pgs_window(PGpu * p, const PSeg & s, int l, int n, const int16_t * rows, int ring, int64_t pos, const float * d) { if (n > 0) RUN(k_in_rows, n, 128, on(rows), on(d), ring, (long long) pos, p->kv, s.win + WIN - n, p->dims + l * D); }
+void pgs_rows(PGpu * p, const PSeg & s, int n, const int16_t * rows, const float * d) { for (int i = 0; i < n; i += 65535) RUN(k_in_rows, n - i < 65535 ? n - i : 65535, 128, on(rows) + (size_t) i * D, on(d) + i, 0, 0ll, p->kv, s.rows + i, (const float *) nullptr); }
+void pgs_keys(PGpu * p, const PSeg & s, int n, const int16_t * keys, const float * d) { if (n > 0) RUN(k_in_keys, warps8(n), 256, on(keys), on(d), p->keys + (size_t) s.keys * D4, n); }
+void pgs_pend(PGpu * p, const PSeg & s, const float * sg) { RUN(k_out, 1, 256, (const float4 *) on(sg), (float4 *) (p->pend + (size_t) s.id * 2 * D), 2 * D / 4); }
+void pgs_kv(PGpu * p, const PWaveIn & w, int l, const PSeg * seg, const PKvOut * outs, int ns) {
+    const PAtt & a = p->al; WaveBuf & b = p->w[w.w]; const int r = ratio(l), nk = a.nk; const bool src = is_kv_source(l), ix = is_index_layer(l); p->skip = 0;
+    mul<0>(p, dense(p->att + a.kv, nk, E, b.xq, E / 128 * D4, w.n, p->fo, nk));
+    for (int i = 0; i < ns; ++i) {
+        const PSeg & s = seg[i]; const PKvOut & o = outs[i]; const float * f0 = p->fo + (size_t) s.t0 * (size_t) nk;
+        const Fin f{f0, nk, s.n, nk, (const float *) (p->att + a.qn), (const float *) (p->att + a.kn), p->dims + l * D, srope(p, s) + (yarn_layer(l) ? ROT : 0), p->qr + (size_t) s.t0 * (QR / 128 * D4), p->kv, s.win + WIN, on(o.kv), on(o.kvd), ix ? p->iw + (size_t) s.t0 * IDX_H : nullptr, nk - IDX_H};
+        RUN(k_fin, s.n, 448, f);
+        if (src && o.sg) OK(cudaMemcpy2DAsync(o.sg, 2 * D * 4, f0 + (size_t) o.sg_from * (size_t) nk + QR + D, (size_t) nk * 4, 2 * D * 4, (size_t) (s.n - o.sg_from), cudaMemcpyDeviceToHost, p->st));
+    }
+    // the matmuls below reuse the output buffer from its start: what they still need lies behind the ones done, so the rows go first
+    if (src) {
+        int at = 0; int nr[N_LANE], b0[N_LANE], a0[N_LANE];
+        for (int i = 0; i < ns; ++i) {
+            const PSeg & s = seg[i]; const PKvOut & o = outs[i]; b0[i] = s.p0 / r; nr[i] = (s.p0 + s.n) / r - b0[i]; a0[i] = at; at += nr[i]; if (nr[i] < 1) continue;
+            const Comp c{p->fo + (size_t) s.t0 * (size_t) nk + QR + D, nk, r, b0[i], s.p0, p->pend + (size_t) s.id * 2 * D, (const float *) (p->att + a.cn), p->ropes + (size_t) s.rope * 2 * ROT, s.p0 - 1, p->a8 + (size_t) a0[i] * (D / 128 * D4), krows(p, s.rows - P_KWIN), on(o.row), on(o.rowd)};
+            RUN(k_comp, nr[i], 128, c);
+        }
+        if (at) mul<0>(p, dense(p->att + a.ixk, IDX_D, D, p->a8, D / 128 * D4, at, p->fo, IDX_D));
+        for (int i = 0; i < ns; ++i) if (nr[i] > 0) {
+            const PSeg & s = seg[i]; const PKvOut & o = outs[i];
+            const Key k{p->fo + (size_t) a0[i] * IDX_D, (const float *) (p->att + a.ikn), p->ropes + (size_t) s.rope * 2 * ROT, r, b0[i], s.p0 - 1, nr[i], p->keys + (size_t) s.keys * D4, on(o.key), on(o.keyd)};
+            RUN(k_key, warps8(nr[i]), 256, k);
+        }
+    }
+    lap(p, L_KV);
+}
+void pgs_pick(PGpu * p, const PWaveIn & w, int l, const PSeg * seg, int ns) {
+    const int r = ratio(l); WaveBuf & b = p->w[w.w]; bool any = false;
+    for (int i = 0; i < ns; ++i) any = any || (seg[i].p0 + seg[i].n) / r > TOPK;
+    if (!any) return;
+    mul<0>(p, dense(p->att + p->al.ixq, IDX_H * IDX_D, QR, p->qr, QR / 128 * D4, w.n, p->fo, IDX_H * IDX_D));
+    for (int i = 0; i < ns; ++i) {
+        const PSeg & s = seg[i]; const int nk = (s.p0 + s.n) / r; if (nk <= TOPK) continue;
+        RUN(k_quant, warps8((long long) s.n * IDX_H), 256, p->fo + (size_t) s.t0 * IDX_H * IDX_D, 1, (long long) s.n * IDX_H, p->a8 + (size_t) s.t0 * IDX_H * D4, IDX_D, srope(p, s), IDX_H, 1, 1.f, false);
+        for (int t = 0; t < s.n; t += p->sq) {
+            const int n = s.n - t < p->sq ? s.n - t : p->sq, at = s.t0 + t;
+            if ((s.p0 + t + n) / r <= TOPK) continue;
+            const bool two = nk > CAND_ALL; uint32_t * const keep = b.keep + (size_t) at * (size_t) p->kw;
+            RUN(k_score, dim3((unsigned) (nk + 127) / 128, (unsigned) (n + 63) / 64), 256, p->keys + (size_t) s.keys * D4, p->a8 + (size_t) at * IDX_H * D4, p->iw + (size_t) at * IDX_H, p->sc, nk, n, two && l > CAND_LAYER ? keep : nullptr, p->kw);
+            RUN(k_select, n, 256, p->sc, nk, s.p0 + t, r, b.pk + (size_t) at * TOPK);
+            if (two && l == CAND_LAYER) RUN(k_keep, n, 256, p->sc, nk, s.p0 + t, keep, p->kw);
+        }
+    }
+    lap(p, L_PICK);
+}
+void pgs_attend(PGpu * p, const PWaveIn & w, int l, const PSeg * seg, const int * lo, int ns) {
+    for (int i = 0; i < ns; ++i) { const PSeg & s = seg[i]; attend(p, p->w[w.w], l, lo[i], s.t0, s.n, s.p0, s.p0, s.win, s.rows, srope(p, s)); }
+}
+void pgs_last(PGpu * p, const PWaveIn & w, const PSeg & s, float * R, float * pre) {
+    WaveBuf & b = p->w[w.w]; const int t = s.t0 + s.n - 1;
+    RUN(k_out, 8, 256, (const float4 *) (b.R + (size_t) t * S * E), (float4 *) on(R), S * E / 4); RUN(k_out, 1, 32, (const float4 *) (b.mix[b.cur] + t), (float4 *) on(pre), 1);
+}
+void pgs_features(PGpu * p, const PWaveIn & w, const PSeg & s, int last, float * out, int stride) { RUN(k_features, last, 128, p->w[w.w].R + (size_t) (s.t0 + s.n - last) * S * E, on(out), stride); }
 
 void pg_ffn_in(PGpu * p, const PWaveIn & w, const uint8_t * image, char * xcpu, int * ids, float * wts) {
     await(p, 1);
@@ -1205,7 +1368,7 @@ void pg_pic_begin(PGpu * p, const char * weights, const float * x, const float *
         get(v.vt, (size_t) tk * d4_row(9 * V_W) > N * d4_row(V_W) ? (size_t) tk * d4_row(9 * V_W) : N * d4_row(V_W)); get(v.turns, (size_t) (vh > vw ? vh : vw) * 128);
     };
     lay(); if (at > p->bytes) { fprintf(stderr, "prompt: no room for a picture\n"); abort(); }
-    const size_t off = (p->bytes - at) & ~(size_t) 4095; base = p->block + off; lay(); if (off < p->low) p->low = off;
+    const size_t off = (p->bytes - at) & ~(size_t) 4095; base = p->block + off; lay(); if (off < p->low) p->low = off; p->used = p->bytes - (p->off < p->low ? p->off : p->low);
     v.vh = vh; v.vw = vw; v.n = n; v.np = np;
     OK(cudaMemcpyAsync(v.wt, weights, P_VIS, cudaMemcpyHostToDevice, p->st)); OK(cudaMemcpyAsync(v.R, x, (size_t) n * V_W * 4, cudaMemcpyHostToDevice, p->st)); OK(cudaMemcpyAsync(v.turns, turns, (size_t) (vh > vw ? vh : vw) * 128, cudaMemcpyHostToDevice, p->st));
 }
@@ -1242,9 +1405,9 @@ bool pg_fill_free(PGpu * p, int r) { const cudaError_t e = cudaEventQuery(p->rin
 void pg_filled(PGpu * p, int slot) { OK(cudaEventRecord(p->slot_ev[slot], p->fill)); }
 void pg_use(PGpu * p, int slot) { OK(cudaStreamWaitEvent(p->st, p->slot_ev[slot], 0)); }
 
-int pg_mark(PGpu * p) { const int m = p->marks++; OK(cudaEventRecord(p->mark[m % PGpu::NM], p->st)); return m; }
-bool pg_done(PGpu * p, int m) { const cudaError_t e = cudaEventQuery(p->mark[m % PGpu::NM]); if (e == cudaErrorNotReady) return false; OK(e); return true; }
-double pg_ms(PGpu * p, int a, int b) { float ms = 0; if (cudaEventElapsedTime(&ms, p->mark[a % PGpu::NM], p->mark[b % PGpu::NM]) != cudaSuccess) return -1; return ms; }
+int pg_mark(PGpu * p) { const unsigned m = p->marks++; OK(cudaEventRecord(p->mark[m & (PGpu::NM - 1)], p->st)); return (int) m; }
+bool pg_done(PGpu * p, int m) { const cudaError_t e = cudaEventQuery(p->mark[(unsigned) m & (PGpu::NM - 1)]); if (e == cudaErrorNotReady) return false; OK(e); return true; }
+double pg_ms(PGpu * p, int a, int b) { float ms = 0; if (cudaEventElapsedTime(&ms, p->mark[(unsigned) a & (PGpu::NM - 1)], p->mark[(unsigned) b & (PGpu::NM - 1)]) != cudaSuccess) return -1; return ms; }
 void pg_sync(PGpu * p) { OK(cudaStreamSynchronize(p->st)); }
 
 static void * find(PGpu * p, int w, const char * what) {

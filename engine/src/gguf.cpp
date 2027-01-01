@@ -19,7 +19,7 @@ struct Cur {
     void skip(uint32_t t, uint64_t n) {
         if (t == STR) { while (n--) str(); return; }
         if (t > F64 || t == ARR) throw std::runtime_error("GGUF: nested array");
-        if ((uint64_t) (e - p) < n * kSize[t]) throw std::runtime_error("GGUF: truncated");
+        if (kSize[t] && n > (uint64_t) (e - p) / kSize[t]) throw std::runtime_error("GGUF: truncated");
         p += n * kSize[t];
     }
 };
@@ -47,27 +47,40 @@ Gguf::Gguf(const std::string & first) {
     }
 }
 
-Gguf::~Gguf() { for (auto & m : maps_) munmap(m.p, m.len); }
+Gguf::Map::~Map() { if (p) munmap(p, len); }
+Gguf::~Gguf() = default;
+
+static uint64_t tensor_bytes(const Tensor & t) {
+    uint64_t n = 1;
+    for (int d = 0; d < 4; ++d) {
+        if (t.ne[d] < 0) throw std::runtime_error(t.name + ": negative dimension");
+        if (t.ne[d] > 0 && n > UINT64_MAX / (uint64_t) t.ne[d]) throw std::runtime_error(t.name + ": dimension overflow");
+        n *= (uint64_t) t.ne[d];
+    }
+    switch (t.type) { case GT_F32: return n * 4; case GT_F16: case GT_BF16: return n * 2; case GT_Q8_0: return n / 32 * 34; case GT_Q6_K: return n / 256 * 210; case GT_MXFP4: case GT_MXFP4_P: return n / 32 * 17; case GT_MXFP8: return n / 32 * 33; default: return 0; }
+}
 
 void Gguf::open(const std::string & path, bool meta) {
     const int fd = ::open(path.c_str(), O_RDONLY | O_CLOEXEC);
     if (fd < 0) throw std::runtime_error("cannot open " + path + ": " + strerror(errno));
-    struct stat st; fstat(fd, &st);
+    struct stat st;
+    if (fstat(fd, &st) != 0 || st.st_size <= 0) { close(fd); throw std::runtime_error("cannot stat " + path); }
     char * base = (char *) mmap(nullptr, (size_t) st.st_size, PROT_READ, MAP_SHARED, fd, 0);
     close(fd);
     if (base == MAP_FAILED) throw std::runtime_error("cannot map " + path);
-    maps_.push_back({base, (size_t) st.st_size});
-    Cur c{base, base + st.st_size};
+    maps_.emplace_back(base, (size_t) st.st_size);
+    const char * const end = base + st.st_size;
+    Cur c{base, end};
     if (c.rd<uint32_t>() != 0x46554747 || c.rd<uint32_t>() != 3) throw std::runtime_error(path + ": not a GGUF v3 file");
     const auto nt = c.rd<uint64_t>(), nk = c.rd<uint64_t>();
     uint64_t align = 32;
     for (uint64_t i = 0; i < nk; ++i) {
         const std::string k(c.str());
         const auto t = c.rd<uint32_t>();
-        Val v{t, t, 1, c.p};
+        Val v{t, t, 1, c.p, end};
         if (t == ARR) { v.etype = c.rd<uint32_t>(); v.n = c.rd<uint64_t>(); v.p = c.p; }
         c.skip(v.etype, v.n);
-        if (k == "general.alignment") align = (uint64_t) scalar(v.type, v.p);
+        if (k == "general.alignment") { align = (uint64_t) scalar(v.type, v.p); if (align == 0) throw std::runtime_error(path + ": zero alignment"); }
         if (meta) kv_[k] = v;
     }
     std::vector<std::pair<Tensor, uint64_t>> ts;
@@ -79,9 +92,12 @@ void Gguf::open(const std::string & path, bool meta) {
         t.type = c.rd<uint32_t>();
         ts.emplace_back(t, c.rd<uint64_t>());
     }
-    const uint64_t data = ((uint64_t) (c.p - base) + align - 1) / align * align;
+    const uint64_t hdr = (uint64_t) (c.p - base);
+    const uint64_t data = ((hdr + align - 1) / align) * align;
     for (auto & [t, off] : ts) {
-        if (data + off > (uint64_t) st.st_size) throw std::runtime_error(t.name + ": outside of its file");
+        const uint64_t tb = tensor_bytes(t);
+        if (data > (uint64_t) st.st_size || off > (uint64_t) st.st_size - data || tb > (uint64_t) st.st_size - data - off)
+            throw std::runtime_error(t.name + ": outside of its file");
         t.data = base + data + off;
         t_[t.name] = t;
     }
@@ -99,7 +115,7 @@ const Tensor & Gguf::get(const std::string & n, uint32_t type, int64_t a, int64_
 double Gguf::num(const std::string & k) const { auto i = kv_.find(k); if (i == kv_.end()) throw std::runtime_error("missing key " + k); return scalar(i->second.type, i->second.p); }
 std::string Gguf::str(const std::string & k) const {
     auto i = kv_.find(k); if (i == kv_.end() || i->second.type != STR) throw std::runtime_error("missing string " + k);
-    Cur c{i->second.p, (const char *) -1}; return std::string(c.str());
+    Cur c{i->second.p, i->second.end}; return std::string(c.str());
 }
 std::vector<double> Gguf::nums(const std::string & k) const {
     auto i = kv_.find(k); if (i == kv_.end() || i->second.type != ARR) throw std::runtime_error("missing array " + k);
@@ -112,7 +128,7 @@ std::vector<uint64_t> Gguf::u64s(const std::string & k) const {
     const auto & a = i->second;
     std::vector<uint64_t> v(a.n);
     for (size_t j = 0; j < v.size(); ++j) {
-        if (kSize[a.etype] == 8) memcpy(&v[j], a.p + 8 * j, 8);
+        if (a.etype == U64 || a.etype == I64) memcpy(&v[j], a.p + 8 * j, 8);
         else v[j] = (uint64_t) (int64_t) scalar(a.etype, a.p + j * kSize[a.etype]);
     }
     return v;
@@ -120,7 +136,7 @@ std::vector<uint64_t> Gguf::u64s(const std::string & k) const {
 std::vector<std::string_view> Gguf::strs(const std::string & k) const {
     auto i = kv_.find(k); if (i == kv_.end() || i->second.etype != STR) throw std::runtime_error("missing array " + k);
     std::vector<std::string_view> v; v.reserve(i->second.n);
-    Cur c{i->second.p, (const char *) -1};
+    Cur c{i->second.p, i->second.end};
     for (uint64_t j = 0; j < i->second.n; ++j) v.push_back(c.str());
     return v;
 }

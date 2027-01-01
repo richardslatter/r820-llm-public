@@ -18,9 +18,17 @@ inline void pgroup_put(PGroup * row, int block, const float * x) {
     alignas(16) int8_t q[32]; float d; int32_t s12; int16_t s16[2];
     quantise(x, Act{q, &d, &s12, s16}, 0, 1);
     g.d[b] = d;
-    int s0 = 0, s1 = 0;
-    for (int i = 0; i < 8; ++i) { memcpy(g.q + 16 * i + 4 * b, q + 4 * i, 4); s0 += q[4 * i] + q[4 * i + 1]; s1 += q[4 * i + 2] + q[4 * i + 3]; }
-    g.s[2 * b] = (int16_t) (12 * s0); g.s[2 * b + 1] = (int16_t) (12 * s1);
+    const uint32_t * q32 = (const uint32_t *) q;
+    uint32_t * dst = (uint32_t *) g.q + b;
+    for (int i = 0; i < 8; ++i) dst[4 * i] = q32[i];
+    const __m128i m0 = _mm_set1_epi32(0x00000101), m1 = _mm_set1_epi32(0x01010000), one = _mm_set1_epi16(1);
+    const __m128i q0 = _mm_load_si128((const __m128i *) q), q1 = _mm_load_si128((const __m128i *) (q + 16));
+    const __m128i a0 = _mm_add_epi16(_mm_maddubs_epi16(m0, q0), _mm_maddubs_epi16(m0, q1));
+    const __m128i a1 = _mm_add_epi16(_mm_maddubs_epi16(m1, q0), _mm_maddubs_epi16(m1, q1));
+    __m128i p = _mm_hadd_epi32(_mm_madd_epi16(a0, one), _mm_madd_epi16(a1, one));
+    p = _mm_hadd_epi32(p, p);
+    g.s[2 * b] = (int16_t) (12 * _mm_cvtsi128_si32(p));
+    g.s[2 * b + 1] = (int16_t) (12 * _mm_extract_epi32(p, 1));
 }
 
 // The sums of 2 rows x T tokens over a group. In assembly: the compiler spills the sums and gets half of port 0's rate.
@@ -62,8 +70,7 @@ inline __m256 fp4_open(const char * row, size_t stride, int head, int g, int ahe
         const char * p = row + (size_t) k * stride, * x;
         if constexpr (PACKED) {
             int e; memcpy(&e, p, 4);
-            const uint32_t c = ((const uint8_t *) p)[4 + g], sel = (c & 3) | (c & 12) << 6 | (c & 48) << 12 | (c & 192) << 18;
-            e4[k] = _mm_shuffle_epi8(_mm_cvtsi32_si128(e), _mm_cvtsi32_si128((int) sel));
+            e4[k] = _mm_shuffle_epi8(_mm_cvtsi32_si128(e), _mm_cvtsi32_si128((int) kFp4Sel.v[((const uint8_t *) p)[4 + g]]));
             x = p + head + 64 * g;
         } else {
             x = p + 68 * g;
@@ -113,7 +120,8 @@ inline void d4_put(const float * v, char * dst) { // 128 values as the card want
     for (int b = 0; b < 4; ++b, v += 32, q += 32) {
         const __m256 s = _mm256_set1_ps(-0.0f); __m256 m = _mm256_setzero_ps();
         for (int i = 0; i < 32; i += 8) m = _mm256_max_ps(m, _mm256_andnot_ps(s, _mm256_loadu_ps(v + i)));
-        d[b] = up22(hmax(m)); const __m256 k = _mm256_set1_ps(d[b] > 0 ? 1.0f / d[b] : 0.0f);
+        d[b] = up22(hmax(m)); const __m256 k = _mm256_set1_ps(d[b] > 1e-37f ? 1.0f / d[b] : 0.0f);
+        if (!(d[b] > 1e-37f)) d[b] = 0.0f;
         const auto cv = [&](int i) { const __m256i x = _mm256_cvtps_epi32(_mm256_mul_ps(_mm256_loadu_ps(v + i), k)); return _mm_packs_epi32(_mm256_castsi256_si128(x), _mm256_extractf128_si256(x, 1)); };
         _mm_storeu_si128((__m128i *) q, _mm_packs_epi16(cv(0), cv(8))); _mm_storeu_si128((__m128i *) (q + 16), _mm_packs_epi16(cv(16), cv(24)));
     }

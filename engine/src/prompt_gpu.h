@@ -55,11 +55,15 @@ struct PgConf {
     const float * dims;                         // [N_LAYER][D]: about how large each dim of a layer's K rows is
 };
 struct PWaveIn { int w, n, p0, pos0; };         // wave, its tokens, first position, the position of window row 128
+// A chat's part of a wave: tokens t0 .. t0+n-1 of it at positions p0 .. ; where its window (128 rows, then the tokens'), compressed
+// rows, keys and ropes begin on the card; its number
+struct PSeg { int t0, n, p0, win, rows, keys, rope, id; };
 
 struct PGpu;
 PGpu * pg_open(Gpu * g, size_t block, const char ** err);
 void   pg_close(PGpu * p);
 int    pg_begin(PGpu * p, const PgConf & c);    // lays the workspace over the end of the weight block; expert slots it has, < 0: does not fit
+void   pg_restore_half(PGpu * p, int half);     // queues decode-weight restore for an unused expert-slot half once st is past it
 void   pg_end(PGpu * p);                        // queues the decode weights' way back
 void   pg_ready(PGpu * p);                      // waits for them
 size_t pg_used(PGpu * p);                       // bytes of the block the workspace covers
@@ -99,6 +103,18 @@ void pg_expert(PGpu * p, const PWaveIn & w, int slot, int at, int n);
 void pg_host_y(PGpu * p, const PWaveIn & w, const float * y); // the host's experts: [160][n][32], pinned
 void pg_features(PGpu * p, const PWaveIn & w, int from, float * out, int stride); // of its tokens from `from` on; pinned
 void pg_last(PGpu * p, const PWaveIn & w, float * R, float * pre); // the last token's streams and mix, pinned
+
+// The same for waves of several chats. Every one's prompt lies in one wave, all layers run on all tokens.
+void pgs_ropes(PGpu * p, const PSeg & s);
+void pgs_window(PGpu * p, const PSeg & s, int l, int n, const int16_t * rows, int ring, int64_t pos, const float * d);
+void pgs_rows(PGpu * p, const PSeg & s, int n, const int16_t * rows, const float * d);
+void pgs_keys(PGpu * p, const PSeg & s, int n, const int16_t * keys, const float * d);
+void pgs_pend(PGpu * p, const PSeg & s, const float * sg);
+void pgs_kv(PGpu * p, const PWaveIn & w, int l, const PSeg * s, const PKvOut * o, int n); // o: where each chat's rows go
+void pgs_pick(PGpu * p, const PWaveIn & w, int l, const PSeg * s, int n);
+void pgs_attend(PGpu * p, const PWaveIn & w, int l, const PSeg * s, const int * lo, int n);
+void pgs_last(PGpu * p, const PWaveIn & w, const PSeg & s, float * R, float * pre);
+void pgs_features(PGpu * p, const PWaveIn & w, const PSeg & s, int last, float * out, int stride); // of its last tokens
 
 // a picture of vh x vw patches. x: the patches' first rows [vh * vw][V_W]; turns: [max(vh, vw)][cos 16, sin 16]; weights: P_VIS bytes; all pinned.
 // Takes the end of the weight block, as pg_begin does; pg_end puts the decode weights back

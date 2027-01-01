@@ -15,7 +15,8 @@ namespace {
 
 void check(int64_t w, int64_t h) {
     if (w < 1 || h < 1) damaged();
-    if (w > 1000000 || h > 1000000 || w * h > 100000000) throw std::runtime_error("the image is too large");
+    if (w > 1000000 || h > 1000000 || w * h > 100000000)
+        throw std::runtime_error("the image is too large");
 }
 
 uint8_t clip(int v) { return (uint8_t) (v < 0 ? 0 : v > 255 ? 255 : v); }
@@ -238,7 +239,7 @@ void unfilter(int filter, const uint8_t * raw, const uint8_t * up, uint8_t * o, 
 Pixels png(In in) {
     in.take(8);
     int w = 0, h = 0, depth = 0, type = 0; bool laced = false, data = false;
-    uint8_t pal[768]{}, clear[256], key[3]{}; bool keyed = false; std::vector<uint8_t> z;
+    uint8_t pal[768]{}, clear[256], key[3]{}; uint32_t grey = 0; bool keyed = false; std::vector<uint8_t> z;
     memset(clear, 255, sizeof(clear));
     while (in.left() >= 8) {
         const size_t n = in.be(4); const uint32_t id = in.be(4);
@@ -255,7 +256,7 @@ Pixels png(In in) {
         if (id == tag("tRNS") && w && type < 4) { // the alpha of palette entries, or one transparent colour: Pillow looks for the low bytes of that in the finished picture
             keyed = true;
             if (type == 3) { memset(clear, 255, sizeof(clear)); memcpy(clear, d.p, std::min<size_t>(n, 256)); }
-            else for (int i = 0; i < 3; ++i) if (i && type == 0) key[i] = key[0]; else { const uint32_t v = d.be(2); key[i] = (uint8_t) (type == 0 && depth == 1 && v ? 255 : v); }
+            else for (int i = 0; i < 3; ++i) if (i && type == 0) key[i] = key[0]; else { const uint32_t v = grey = d.be(2); key[i] = (uint8_t) (type == 0 && depth == 1 && v ? 255 : v); }
         }
         if (id != tag("IHDR")) continue;
         const uint32_t cols = d.be(4), rows = d.be(4);
@@ -284,10 +285,11 @@ Pixels png(In in) {
             const auto index = [&](int i) { return s[(size_t) i * bits >> 3] >> (8 - bits - ((size_t) i * bits & 7)) & ((1 << bits) - 1); };
             if (type == 2 && depth == 8 && dx == 1) memcpy(o, s, len);
             else if (bits <= 8) for (int i = 0; i < n; ++i, o += dx * 3) memcpy(o, pal + 3 * index(i), 3);
-            else if (type == 0) for (int i = 0; i < n; ++i, s += 2, o += dx * 3) o[0] = o[1] = o[2] = s[0] ? 255 : s[1]; // Pillow clips 16 bit grey
+            else if (type == 0) for (int i = 0; i < n; ++i, s += 2, o += dx * 3) o[0] = o[1] = o[2] = s[0]; // Pillow clips 16 bit grey: all but black is white then
             else { const int k = type == 4 ? 0 : depth / 8; for (int i = 0; i < n; ++i, s += bpp, o += dx * 3) { o[0] = s[0]; o[1] = s[k]; o[2] = s[2 * k]; } }
             s = row.data();
-            if (!p.a.empty()) for (int i = 0; i < n; ++i) { const size_t q = at + (size_t) (i * dx); p.a[q] = type == 3 ? clear[index(i)] : type >= 4 ? s[(size_t) (i + 1) * bpp - (size_t) depth / 8] : memcmp(&p.rgb[q * 3], key, 3) ? 255 : 0; }
+            if (!p.a.empty()) for (int i = 0; i < n; ++i) { const size_t q = at + (size_t) (i * dx); p.a[q] = type == 3 ? clear[index(i)] : type >= 4 ? s[(size_t) (i + 1) * bpp - (size_t) depth / 8]
+                : (type == 0 && depth == 16 ? (uint32_t) (s[2 * i] << 8 | s[2 * i + 1]) != grey : memcmp(&p.rgb[q * 3], key, 3) != 0) ? 255 : 0; }
             std::swap(row, up);
         }
     };
@@ -488,8 +490,26 @@ const uint8_t standard_tables[416] = {
     138, 146, 147, 148, 149, 150, 151, 152, 153, 154, 162, 163, 164, 165, 166, 167, 168, 169, 170, 178, 179, 180, 181, 182, 183, 184, 185, 186, 194, 195, 196, 197, 198, 199, 200, 201,
     202, 210, 211, 212, 213, 214, 215, 216, 217, 218, 226, 227, 228, 229, 230, 231, 232, 233, 234, 242, 243, 244, 245, 246, 247, 248, 249, 250};
 
+int exif_turn(const uint8_t * b, size_t size) { // the orientation of an Exif segment, 1 to 8; 0: none
+    const auto num = [&](size_t at, size_t n) { uint32_t v = 0; if (at + n <= size) for (size_t i = 0; i < n; ++i) v |= (uint32_t) b[at + i] << 8 * (*b == 'I' ? i : n - 1 - i); return v; };
+    const size_t dir = num(4, 4);
+    for (size_t i = 0, n = num(dir, 2); i < n; ++i) if (num(dir + 2 + 12 * i, 2) == 0x112) { const uint32_t v = num(dir + 10 + 12 * i, 2); return v < 9 ? (int) v : 0; }
+    return 0;
+}
+Pixels turned(Pixels p, int how) { // as ImageOps.exif_transpose does it
+    if (how < 2) return p;
+    const bool swap = how > 4, right = how == 2 || how == 3 || how > 6, up = how == 3 || how == 4 || how == 6 || how == 7;
+    Pixels o{swap ? p.h : p.w, swap ? p.w : p.h, std::vector<uint8_t>(p.rgb.size()), {}}; uint8_t * q = o.rgb.data();
+    for (int y = 0; y < o.h; ++y) for (int x = 0; x < o.w; ++x, q += 3) {
+        const int a = swap ? y : x, b = swap ? x : y;
+        memcpy(q, &p.rgb[((size_t) (up ? p.h - 1 - b : b) * (size_t) p.w + (size_t) (right ? p.w - 1 - a : a)) * 3], 3);
+    }
+    return o;
+}
+
 class Jpeg {
 public:
+    int turn = 0;
     explicit Jpeg(In in) : in(in) {}
     Pixels run() {
         in.take(2);
@@ -512,6 +532,7 @@ public:
             else if (m > 0xc2 && m < 0xd0 && m != 0xcc) unsupported();
             else if (m == 0xdd) restart = (int) s.be(2);
             else if (m == 0xe0 && n >= 16 && !memcmp(s.p, "JFIF", 5)) jfif = true;
+            else if (m == 0xe1 && n >= 16 && !memcmp(s.p, "Exif\0", 6)) { if (!turn) turn = exif_turn(s.p + 6, s.left() - 6); }
             else if (m == 0xee && n >= 14 && !memcmp(s.p, "Adobe", 5)) adobe = s.p[11];
             else if (m == 0xda && scan(s)) return finish();
         }
@@ -1412,7 +1433,7 @@ Pixels image_decode(std::string_view f) {
     const In in{(const uint8_t *) f.data(), (const uint8_t *) f.data() + f.size()};
     Pixels p;
     if (f.starts_with("\x89PNG\r\n\x1a\n")) p = png(in);
-    else if (f.starts_with("\xff\xd8\xff")) p = Jpeg(in).run();
+    else if (f.starts_with("\xff\xd8\xff")) { Jpeg j(in); p = j.run(); p = turned(std::move(p), j.turn); }
     else if (f.starts_with("GIF87a") || f.starts_with("GIF89a")) p = gif(in);
     else if (f.starts_with("BM")) p = bmp(in);
     else if (f.starts_with("RIFF") && f.size() > 12 && f.substr(8, 4) == "WEBP") p = webp(in);

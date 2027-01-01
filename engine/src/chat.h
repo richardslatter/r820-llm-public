@@ -23,10 +23,12 @@ struct ChatRequest {
 inline constexpr std::string_view IMAGE_MARK = "<｜deepseek_image｜>";
 
 struct ChatPrompt {
-    std::string text;                    // to be encoded with parse_special = true
+    std::string text;                    // the parts in `special` are control tokens, all else is plain text whatever it spells
+    std::vector<std::pair<size_t, size_t>> special; // position, length
     bool thinking_open = false;          // the generation starts inside <think>
     struct Image { size_t at; std::string url; };
     std::vector<Image> images;           // in the text's order; at each `at` stands IMAGE_MARK
+    size_t fixed = 0;                    // the text before it is likely to start other chats too (0: unknown)
 };
 
 ChatPrompt render_chat(const ChatRequest & r); // JsonError / std::runtime_error with the template's own messages on bad input

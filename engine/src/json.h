@@ -11,6 +11,7 @@
 #include <string>
 #include <string_view>
 #include <utility>
+#include <unordered_map>
 #include <vector>
 
 namespace rx {
@@ -259,13 +260,19 @@ private:
             if (c >= e) fail("unexpected end");
             switch (*c) {
                 case '{': {
-                    Json j = object(); ++c; ws();
+                    Json j = object(); ++c; ws(); std::unordered_map<std::string, size_t> at; // of a large object: the places of its keys
                     if (c < e && *c == '}') { ++c; return j; }
                     for (;;) {
                         ws(); if (c >= e || *c != '"') fail("expected a key");
                         std::string k = string(); ws();
                         if (c >= e || *c != ':') fail("expected ':'");
-                        ++c; Json v = value(); j[k] = std::move(v); ws();
+                        ++c; Json v = value();
+                        if (j.o_.size() < 32) j[k] = std::move(v);
+                        else {
+                            if (at.empty()) for (size_t i = 0; i < j.o_.size(); ++i) at.emplace(j.o_[i].first, i);
+                            if (const auto [it, fresh] = at.emplace(k, j.o_.size()); fresh) j.o_.emplace_back(std::move(k), std::move(v)); else j.o_[it->second].second = std::move(v);
+                        }
+                        ws();
                         if (c < e && *c == ',') { ++c; continue; }
                         if (c < e && *c == '}') { ++c; return j; }
                         fail("expected ',' or '}'");

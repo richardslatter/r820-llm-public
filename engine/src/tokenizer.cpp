@@ -90,7 +90,7 @@ uint64_t hash_bytes(const char * p, size_t n) {
     auto mix = [&](uint64_t v) { const auto m = (unsigned __int128) (h ^ v) * 0xd6e8feb86659fd93ull; h = (uint64_t) m ^ (uint64_t) (m >> 64); };
     uint64_t v;
     while (n > 8) { memcpy(&v, p, 8); mix(v); p += 8; n -= 8; }
-    v = 0; memcpy(&v, p, n); mix(v);
+    v = 0; if (n) memcpy(&v, p, n); mix(v);
     return h;
 }
 
@@ -160,12 +160,14 @@ public:
         if (pre != "joyai-llm") fail("pre-tokenizer '" + std::string(pre) + "' is not the one built in");
         if (text.empty() || text.size() != type.size() || text.size() >= 1u << 17) fail("bad vocabulary");
         n_ = (int) text.size();
+        if (eos_ < 0 || eos_ >= n_) fail("missing or invalid eos_token_id");
         build(text, type, merge);
     }
 
     std::vector<int32_t> encode(std::string_view s, bool parse_special) const override {
         std::vector<int32_t> out;
         out.reserve(s.size() / 3 + 8);
+        if (!parse_special) { fragment(s, out); return out; }
         size_t from = 0;
         for (size_t i = 0; i < s.size();) {
             if (!special_first_[(uint8_t) s[i]]) { ++i; continue; }
@@ -409,7 +411,7 @@ private:
             if (gap && seg != gap_seg) flush(p);
 
             const Ch d = at(p + c.len);
-            if (*p > 0x20 && (c.cls & PUNCT) && (d.cls & ALPHA)) {
+            if ((uint8_t) *p > 0x20 && (uint8_t) *p < 0x80 && (c.cls & PUNCT) && (d.cls & ALPHA)) {
                 const char * q = p + 1;
                 while (q < e && (uint8_t) *q < 0x80 && (cls_.ascii[(uint8_t) *q] & ALPHA)) ++q;
                 emit(p, q); p = q;

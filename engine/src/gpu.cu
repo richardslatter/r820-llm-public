@@ -22,33 +22,35 @@ namespace {
 constexpr int NT = 256, SMEM = 32 * 1024 - 256, CAP = WIN + TOPK, RINGG = 256, MAXH = 48;
 constexpr int MAX_CAND = 16384;
 
-enum { J_EXIT, J_STEP, J_ATT1, J_ATT2, J_SHEXP, J_ENGRAM, J_HEAD, J_ROWS };
+enum { J_EXIT, J_STEP, J_ATT1, J_ATT2, J_SHEXP, J_ENGRAM, J_HEAD, J_ROWS, J_ATT };
 
 struct Job {
     int type, l, B, a;                  // a: win_lo (att2), first group (engram, head), pick or not (att1)
     const char * x;                     // host activations
     const void * in;                    // host arguments
     float * y[4];
-    int b, c, p0, same;                 // b: groups (engram, head), c: leading dimension (head)
+    int b, c, pad, same;                 // b: groups (engram, head), c: leading dimension (head)
 };
 static_assert(sizeof(Job) % 16 == 0, "copied as int4");
 
 struct Mbox {
-    volatile int seq, done, state, pad;
-    Job job[16];
+    alignas(64) volatile int seq; volatile int soon; // soon: the next job's number once it is near: then it is watched closely
+    alignas(64) volatile int done;
+    alignas(64) volatile int state;
+    alignas(64) Job job[16];
     volatile unsigned long long t[2][256]; // card clock: job seen, job done (gpu_times)
-    volatile unsigned long long st[8][40]; volatile int ns[8]; // by job kind, with RX_STAGES
+    volatile unsigned long long st[9][40]; volatile int ns[9]; // by job kind, with RX_STAGES
 };
 struct Dev {
     unsigned bar, fin; volatile int cmd; int seq;
     Job job;
-    int B, p0, n_pick, pad;
-    GpuPick pick;
-    alignas(16) int nk[8];
-    alignas(16) float rope[8][2][ROT];              // [query][plain, yarn][32 cos, 32 sin]
-    alignas(16) int na[8];
-    alignas(16) float cx[8];
-    uint32_t meta[8][4], hist[8][2048];
+    int B, pad[3];
+    alignas(16) GpuPick pick[N_LANE];
+    alignas(16) int nk[MAX_STEP];
+    alignas(16) GpuStep step;
+    alignas(16) int na[MAX_STEP];
+    alignas(16) float cx[MAX_STEP];
+    uint32_t meta[LANE_STEP][4], hist[LANE_STEP][2048];
     int ns; unsigned long long st[40];
 };
 struct Bufs {
@@ -62,12 +64,14 @@ struct Bufs {
     float * oa;
     uint32_t * dl;                      // [B][CAP] rows of the cache
     uint32_t * lst;                     // [B][TOPK] pool slots
-    half * k;                           // [N_ALL*RINGG + pool][D]: rows as values
+    int pool0;                          // first row of the pool: the windows, GPU_WIN rows a chat, come before it
+    half * k;                           // [pool0 + pool][D]: rows as values
     int * k8;                           // the same rows as keys, [16 + D/4]: a scale per 32, then int8
     int * q8;                           // queries the same way, [B][MAXH][16 + D/4]
     int * key[4];                       // [rows][36]: 4 scales, 128 int8
-    int * iq; float * iw, * is;         // [B*32][36], [B][32], [B][n]
-    int * cidx; uint32_t * cu; int * dout;
+    int * iq; float * iw, * is;         // [B*32][36], [B][32], [B][score_row(n)]
+    uint8_t * keep; int n_keep;         // [B][n_keep]: the blocks of rows that the layers after CAND_LAYER may search
+    int * cidx; uint32_t * cu; int * dout; // of the queries of one chat
     const GpuLayer * layer;
 };
 
@@ -94,52 +98,46 @@ DEV void sync(Dev * dev, unsigned & gen) {
     __syncthreads();
 }
 
-// Rows [4*ga, 4*gb) of a Q6 matrix times NC activations of K = 256*nb inputs (int8 q [c][sq], a scale per 32 in d [c][sd]).
-// One warp a group: 8 lanes a row, each lane 32 weights of a block. SC columns come through shared memory, the rest from L2.
-// out(c, group, float4) runs on one lane.
-template <int NC, int SC, class Out>
-DEVN void q6_core(const char * w, int nb, int ga, int gb, const int8_t * q, int sq, const float * d, int sd, char * smem, Out out, int skip) {
-    // skip: blocks of 256 inputs at the rows' start that are left out (q and d begin behind them)
-    const int K = (nb - skip) * 256, tid = threadIdx.x, lane = tid & 31, warp = tid >> 5, k = lane & 7;
+// Rows [4*ga, 4*gb) of a Q6 matrix, its blocks b0 .. b1-1 of 256 inputs, times NC activations (int8 q [c][sq], a scale per 32
+// in d [c][sd], both from block b0 on; they pass through shared memory). One warp a group: 8 lanes a row, each lane 32 weights
+// of a block. out(c, group, float4) runs on one lane.
+template <int NC, class Out>
+DEVN void q6_core(const char * w, int nb, int ga, int gb, const int8_t * q, int sq, const float * d, int sd, char * smem, Out out, int b0, int b1) {
+    const int K = (b1 - b0) * 256, tid = threadIdx.x, lane = tid & 31, warp = tid >> 5, k = lane & 7;
     const bool sw = k >= 4;
     const int o1 = 32 * k + (sw ? 16 : 0), o2 = 32 * k + (sw ? 0 : 16);
-    int8_t * sxq = (int8_t *) smem; float * sxd = (float *) (smem + SC * K);
-    if (SC > 0) {
-        __syncthreads();
-        for (int i = tid; i < SC * K / 16; i += NT) { const int c = i / (K / 16), j = i % (K / 16); ((int4 *) sxq)[i] = __ldcg((const int4 *) (q + (long long) c * sq) + j); }
-        for (int i = tid; i < SC * K / 128; i += NT) { const int c = i / (K / 128), j = i % (K / 128); ((float4 *) sxd)[i] = __ldcg((const float4 *) (d + (long long) c * sd) + j); }
-        __syncthreads();
-    }
+    int8_t * sxq = (int8_t *) smem; float * sxd = (float *) (smem + NC * K);
+    __syncthreads();
+    for (int i = tid; i < NC * K / 16; i += NT) { const int c = i / (K / 16), j = i % (K / 16); ((int4 *) sxq)[i] = __ldcg((const int4 *) (q + (long long) c * sq) + j); }
+    for (int i = tid; i < NC * K / 128; i += NT) { const int c = i / (K / 128), j = i % (K / 128); ((float4 *) sxd)[i] = __ldcg((const float4 *) (d + (long long) c * sd) + j); }
+    __syncthreads();
     const size_t gr = ((size_t) nb * 840 + 127) & ~(size_t) 127;
     for (int G = ga + warp; G < gb; G += NT / 32) {
         float acc[NC];
 #pragma unroll
         for (int c = 0; c < NC; ++c) acc[c] = 0.f;
         const char * base = w + G * gr;
-        int4 ql = __ldg((const int4 *) (base + skip * 768 + lane * 16)); uint2 qh = __ldg((const uint2 *) (base + skip * 768 + 512 + lane * 8));
-        char2 sc = __ldg((const char2 *) (base + nb * 768 + skip * 64 + lane * 2)); unsigned short df = __ldg((const unsigned short *) (base + nb * 832 + skip * 8 + (lane >> 3) * 2));
-        for (int ib = skip; ib < nb; ++ib) { // the next block's loads are in flight while this one is computed
-            const int nx = min(ib + 1, nb - 1);
+        int4 ql = __ldg((const int4 *) (base + b0 * 768 + lane * 16)); uint2 qh = __ldg((const uint2 *) (base + b0 * 768 + 512 + lane * 8));
+        char2 sc = __ldg((const char2 *) (base + nb * 768 + b0 * 64 + lane * 2)); unsigned short df = __ldg((const unsigned short *) (base + nb * 832 + b0 * 8 + (lane >> 3) * 2));
+        for (int ib = b0; ib < b1; ++ib) { // the next block's loads are in flight while this one is computed
+            const int nx = min(ib + 1, b1 - 1);
             const int4 nql = __ldg((const int4 *) (base + nx * 768 + lane * 16)); const uint2 nqh = __ldg((const uint2 *) (base + nx * 768 + 512 + lane * 8));
             const char2 nsc = __ldg((const char2 *) (base + nb * 768 + nx * 64 + lane * 2)); const unsigned short ndf = __ldg((const unsigned short *) (base + nb * 832 + nx * 8 + (lane >> 3) * 2));
             const float dw = __half2float(__ushort_as_half(df)), f1 = dw * (float) sc.x, f2 = dw * (float) sc.y;
             constexpr int LO = 0x0F0F0F0F, HI = 0x30303030, A = 0x60606060, X = 0x80808080; // weight + 32 -> int8
             const int a0 = (lop3_f8(ql.x & LO, qh.x, HI) + A) ^ X, a1 = (lop3_f8(ql.y & LO, qh.x >> 2, HI) + A) ^ X;
             const int a2 = (lop3_f8(ql.z & LO, qh.x << 2, HI) + A) ^ X, a3 = (lop3_f8(ql.w & LO, qh.x << 4, HI) + A) ^ X;
-            const int b0 = (lop3_f8((ql.x >> 4) & LO, qh.y, HI) + A) ^ X, b1 = (lop3_f8((ql.y >> 4) & LO, qh.y >> 2, HI) + A) ^ X;
-            const int b2 = (lop3_f8((ql.z >> 4) & LO, qh.y << 2, HI) + A) ^ X, b3 = (lop3_f8((ql.w >> 4) & LO, qh.y << 4, HI) + A) ^ X;
+            const int b0_ = (lop3_f8((ql.x >> 4) & LO, qh.y, HI) + A) ^ X, b1_ = (lop3_f8((ql.y >> 4) & LO, qh.y >> 2, HI) + A) ^ X;
+            const int b2_ = (lop3_f8((ql.z >> 4) & LO, qh.y << 2, HI) + A) ^ X, b3_ = (lop3_f8((ql.w >> 4) & LO, qh.y << 4, HI) + A) ^ X;
 #pragma unroll
             for (int c = 0; c < NC; ++c) {
-                const bool in = c < SC;
-                const int jb = ib - skip;
-                const int8_t * xc = in ? sxq + c * K + jb * 256 : q + (long long) c * sq + jb * 256;
-                const float * dc = in ? sxd + c * (K / 32) + jb * 8 : d + (long long) c * sd + jb * 8;
-                const int4 x = in ? *(const int4 *) (xc + o1) : __ldcg((const int4 *) (xc + o1)), y = in ? *(const int4 *) (xc + o2) : __ldcg((const int4 *) (xc + o2));
+                const int8_t * xc = sxq + c * K + (ib - b0) * 256; const float * dc = sxd + c * (K / 32) + (ib - b0) * 8;
+                const int4 x = *(const int4 *) (xc + o1), y = *(const int4 *) (xc + o2);
                 int s1 = __dp4a(a0, x.x, 0); s1 = __dp4a(a1, x.y, s1); s1 = __dp4a(a2, x.z, s1); s1 = __dp4a(a3, x.w, s1);
-                int s2 = __dp4a(b0, y.x, 0); s2 = __dp4a(b1, y.y, s2); s2 = __dp4a(b2, y.z, s2); s2 = __dp4a(b3, y.w, s2);
-                acc[c] = fmaf(in ? dc[k] : __ldcg(dc + k), fmaf(f1, (float) s1, f2 * (float) s2), acc[c]);
+                int s2 = __dp4a(b0_, y.x, 0); s2 = __dp4a(b1_, y.y, s2); s2 = __dp4a(b2_, y.z, s2); s2 = __dp4a(b3_, y.w, s2);
+                acc[c] = fmaf(dc[k], fmaf(f1, (float) s1, f2 * (float) s2), acc[c]);
             }
-            if (ib + 1 < nb) { ql = nql; qh = nqh; sc = nsc; df = ndf; }
+            if (ib + 1 < b1) { ql = nql; qh = nqh; sc = nsc; df = ndf; }
         }
 #pragma unroll
         for (int c = 0; c < NC; ++c) {
@@ -152,22 +150,20 @@ DEVN void q6_core(const char * w, int nb, int ga, int gb, const int8_t * q, int 
     }
 }
 
+// skip: blocks at the rows' start that are left out (q and d begin behind them). Activations that do not fit in shared memory
+// go in two halves
+__device__ float4 q6_half[8][32768];                // the first half's sums, a place for every group of 4 rows
 template <int NC, class Out>
 DEV void q6_fit(const char * w, int nb, int ga, int gb, const int8_t * q, int sq, const float * d, int sd, char * smem, Out out, int skip = 0) {
-    const int fit = SMEM / ((nb - skip) * (256 + 32)); // columns that fit in shared memory
-    if (fit >= NC) q6_core<NC, NC>(w, nb, ga, gb, q, sq, d, sd, smem, out, skip);
-    else if (NC > 6 && fit >= 6) q6_core<NC, (NC > 6 ? 6 : 0)>(w, nb, ga, gb, q, sq, d, sd, smem, out, skip);
-    else if (NC > 5 && fit >= 5) q6_core<NC, (NC > 5 ? 5 : 0)>(w, nb, ga, gb, q, sq, d, sd, smem, out, skip);
-    else if (NC > 4 && fit >= 4) q6_core<NC, (NC > 4 ? 4 : 0)>(w, nb, ga, gb, q, sq, d, sd, smem, out, skip);
-    else if (NC > 3 && fit >= 3) q6_core<NC, (NC > 3 ? 3 : 0)>(w, nb, ga, gb, q, sq, d, sd, smem, out, skip);
-    else q6_core<NC, 0>(w, nb, ga, gb, q, sq, d, sd, smem, out, skip);
+    if ((nb - skip) * 288 * NC <= SMEM) { q6_core<NC>(w, nb, ga, gb, q, sq, d, sd, smem, out, skip, nb); return; }
+    const int h = (nb - skip + 1) / 2;
+    q6_core<NC>(w, nb, ga, gb, q, sq, d, sd, smem, [] (int c, int G, float4 v) { q6_half[c][G] = v; }, skip, skip + h);
+    q6_core<NC>(w, nb, ga, gb, q + h * 256, sq, d + h * 8, sd, smem, [=] (int c, int G, float4 v) { const float4 u = q6_half[c][G]; out(c, G, make_float4(u.x + v.x, u.y + v.y, u.z + v.z, u.w + v.w)); }, skip + h, nb);
 }
 
-// the block's share of groups [0, n)
+// groups [ga, gb) for B activations, 8 at most
 template <class Out>
-DEV void q6_mul(int B, const char * w, int nb, int n, const int8_t * q, int sq, const float * d, int sd, char * smem, Out out, int g0 = 0, int skip = 0) {
-    const int ga = g0 + (int) ((long long) n * blockIdx.x / gridDim.x), gb = g0 + (int) ((long long) n * (blockIdx.x + 1) / gridDim.x);
-    if (ga >= gb) return;
+DEV void q6_eight(int B, const char * w, int nb, int ga, int gb, const int8_t * q, int sq, const float * d, int sd, char * smem, Out out, int skip) {
     switch (B) {
         case 1: q6_fit<1>(w, nb, ga, gb, q, sq, d, sd, smem, out, skip); break;
         case 2: q6_fit<2>(w, nb, ga, gb, q, sq, d, sd, smem, out, skip); break;
@@ -178,6 +174,20 @@ DEV void q6_mul(int B, const char * w, int nb, int n, const int8_t * q, int sq, 
         case 7: q6_fit<7>(w, nb, ga, gb, q, sq, d, sd, smem, out, skip); break;
         default: q6_fit<8>(w, nb, ga, gb, q, sq, d, sd, smem, out, skip); break;
     }
+}
+template <class Out> // more of them: apart, so that the steps of one chat keep their registers
+DEVN void q6_wide(int B, const char * w, int nb, int ga, int gb, const int8_t * q, int sq, const float * d, int sd, char * smem, Out out, int skip) {
+    for (int c0 = 0; c0 < B; c0 += 8) q6_eight(min(8, B - c0), w, nb, ga, gb, q + c0 * (long long) sq, sq, d + c0 * (long long) sd, sd, smem, [=] (int c, int G, float4 v) { out(c0 + c, G, v); }, skip);
+}
+template <class Out>
+DEV void q6_range(int B, const char * w, int nb, int ga, int gb, const int8_t * q, int sq, const float * d, int sd, char * smem, Out out, int skip = 0) {
+    if (B > 8) q6_wide(B, w, nb, ga, gb, q, sq, d, sd, smem, out, skip); else q6_eight(B, w, nb, ga, gb, q, sq, d, sd, smem, out, skip);
+}
+// the block's share of groups [0, n)
+template <class Out>
+DEV void q6_mul(int B, const char * w, int nb, int n, const int8_t * q, int sq, const float * d, int sd, char * smem, Out out, int g0 = 0, int skip = 0) {
+    const int ga = g0 + (int) ((long long) n * blockIdx.x / gridDim.x), gb = g0 + (int) ((long long) n * (blockIdx.x + 1) / gridDim.x);
+    if (ga < gb) q6_range(B, w, nb, ga, gb, q, sq, d, sd, smem, out, skip);
 }
 
 // a warp: 32 floats -> int8 and their scale
@@ -242,7 +252,7 @@ DEVN void att_scores(const Bufs & b, const Dev * dev, int B, char * smem) {
     constexpr int W = 16 + D / 4, MI = 0x4B400000; constexpr float MF = 12582912.f; // an int sum seeded with MI is the float MF + sum
     const int tid = threadIdx.x, warp = tid >> 5, k = tid & 15, hi = (tid >> 4) & 1;
     int * const sq = (int *) smem;
-    int na[8], cum[9]; cum[0] = 0;
+    int na[MAX_STEP], cum[MAX_STEP + 1]; cum[0] = 0;
     for (int a = 0; a < B; ++a) { na[a] = __ldcg(dev->na + a); cum[a + 1] = cum[a] + (na[a] + 15) / 16; }
     const int tot = cum[B];
     const int u0 = (int) ((long long) tot * blockIdx.x / gridDim.x), u1 = (int) ((long long) tot * (blockIdx.x + 1) / gridDim.x);
@@ -253,7 +263,11 @@ DEVN void att_scores(const Bufs & b, const Dev * dev, int B, char * smem) {
         const int n = na[a];
         if (held != a) {
             __syncthreads();
-            for (int i = tid; i < NH * W / 4; i += NT) ((int4 *) sq)[i] = __ldcg((const int4 *) (b.q8 + a * MAXH * W) + i);
+            for (int i = tid; i < NH * (W / 4); i += NT) {
+                const int h = i / (W / 4), j = i % (W / 4);
+                const int dst = j < 4 ? i : h * (W / 4) + 4 + ((j - 4) & 1) * 16 + ((j - 4) >> 1);
+                ((int4 *) sq)[dst] = __ldcg((const int4 *) (b.q8 + a * MAXH * W) + i);
+            }
             __syncthreads();
             held = a;
         }
@@ -266,7 +280,7 @@ DEVN void att_scores(const Bufs & b, const Dev * dev, int B, char * smem) {
                 float v[8];
 #pragma unroll
                 for (int h = 0; h < 8; ++h) {
-                    const int * qh = sq + (h0 + h) * W; const int4 p = *(const int4 *) (qh + 16 + 8 * k), q = *(const int4 *) (qh + 20 + 8 * k);
+                    const int * qh = sq + (h0 + h) * W; const int4 p = *(const int4 *) (qh + 16 + 4 * k), q = *(const int4 *) (qh + 80 + 4 * k);
                     int z = __dp4a(x.x, p.x, MI); z = __dp4a(x.y, p.y, z); z = __dp4a(x.z, p.z, z); z = __dp4a(x.w, p.w, z);
                     z = __dp4a(y.x, q.x, z); z = __dp4a(y.y, q.y, z); z = __dp4a(y.z, q.z, z); z = __dp4a(y.w, q.w, z);
                     v[h] = (__int_as_float(z) - MF) * (kd * ((const float *) qh)[k]);
@@ -298,8 +312,8 @@ DEVN void att_softmax(const Bufs & b, const Dev * dev, const float * sink, int B
         for (int i = lane; i < n; i += 32, ++cnt) { const float v = __ldcg(s + i); vals[cnt] = v; mx = fmaxf(mx, v); }
 #pragma unroll
         for (int o = 16; o > 0; o >>= 1) mx = fmaxf(mx, __shfl_xor_sync(~0u, mx, o));
-        float sum = lane == 0 ? expf(sk - mx) : 0.f;
-        for (int j = 0; j < cnt; ++j) { const float e = expf(vals[j] - mx); vals[j] = e; sum += e; }
+        float sum = lane == 0 ? __expf(sk - mx) : 0.f;
+        for (int j = 0; j < cnt; ++j) { const float e = __expf(vals[j] - mx); vals[j] = e; sum += e; }
 #pragma unroll
         for (int o = 16; o > 0; o >>= 1) sum += __shfl_xor_sync(~0u, sum, o);
         const float inv = 1.f / sum;
@@ -385,7 +399,7 @@ DEVN void att_values(const Bufs & b, const Dev * dev, int B, bool yarn, char * s
             for (int i = 0; i < TH; ++i) {
                 float4 v = o[i];
                 if (d >= D - ROT) {
-                    const int pr = (d - (D - ROT)) / 2; const float * rp = dev->rope[a][yarn];
+                    const int pr = (d - (D - ROT)) / 2; const float * rp = dev->step.rope[a][yarn];
                     const float2 x = turn(rp, pr, make_float2(v.x, v.y), true), y = turn(rp, pr + 1, make_float2(v.z, v.w), true);
                     v = make_float4(x.x, x.y, y.x, y.y);
                 }
@@ -437,18 +451,33 @@ DEV int find_bucket(const uint32_t * h, int nb, uint32_t rem, uint32_t * sum, ui
 }
 
 template <int NQ>
-DEVN void idx_score(const Bufs & bf, const Dev * dev, int q0, char * smem) {
+DEVN void idx_score(const Bufs & bf, const GpuPick & P, int q0, bool within, char * smem) { // within: only the rows of kept blocks count
     constexpr int MI = 0x4B400000; constexpr float MF = 12582912.f; // an int sum seeded with MI is the float MF + sum
     constexpr int QS = 32 * 36;
     int * sQ = (int *) smem; float * sW = (float *) (sQ + NQ * QS); int * sK = (int *) (sW + NQ * 32); float * sO = (float *) (sK + 64 * 37);
-    const int tid = threadIdx.x, lane = tid & 31, warp = tid >> 5, n = dev->pick.n;
-    const int * keys = bf.key[dev->pick.stream];
-    for (int i = tid; i < NQ * QS / 4; i += NT) ((int4 *) sQ)[i] = __ldcg((const int4 *) (bf.iq + q0 * QS) + i);
-    for (int i = tid; i < NQ * 32; i += NT) sW[i] = __ldcg(bf.iw + q0 * 32 + i);
+    const int tid = threadIdx.x, lane = tid & 31, warp = tid >> 5, n = P.n, Q0 = P.q0 + q0; const long long st = P.stride;
+    const int * keys = bf.key[P.stream] + (long long) P.k0 * 36;
+    for (int i = tid; i < NQ * QS / 4; i += NT) ((int4 *) sQ)[i] = __ldcg((const int4 *) (bf.iq + Q0 * QS) + i);
+    for (int i = tid; i < NQ * 32; i += NT) sW[i] = __ldcg(bf.iw + Q0 * 32 + i);
     __syncthreads();
     const int ks = (int) ((long long) n * blockIdx.x / gridDim.x), ke = (int) ((long long) n * (blockIdx.x + 1) / gridDim.x);
     for (int k0 = ks; k0 < ke; k0 += 64) {
         const int nk = min(64, ke - k0);
+        if (within) {
+            int any = 0;
+            const int b0 = k0 / CAND_SIZE, nb_t = (k0 + nk - 1) / CAND_SIZE - b0 + 1;
+            for (int i = tid; i < NQ * nb_t; i += NT) {
+                const int q = i / nb_t, blk = b0 + i - q * nb_t;
+                if (blk * CAND_SIZE < P.nv[q0 + q] && __ldcg(bf.keep + (long long) (Q0 + q) * bf.n_keep + blk)) any = 1;
+            }
+            if (!__syncthreads_or(any)) {
+                for (int i = tid; i < NQ * nk; i += NT) {
+                    const int q = i / nk, r = i - q * nk;
+                    bf.is[(Q0 + q) * st + k0 + r] = -INFINITY;
+                }
+                continue;
+            }
+        }
         for (int i = tid; i < nk * 9; i += NT) {
             const int r = i / 9, c = i - r * 9;
             const int4 v = __ldcg((const int4 *) (keys + (long long) (k0 + r) * 36) + c);
@@ -462,6 +491,7 @@ DEVN void idx_score(const Bufs & bf, const Dev * dev, int q0, char * smem) {
         float a0[NQ], a1[NQ];
 #pragma unroll
         for (int q = 0; q < NQ; ++q) { a0[q] = 0.f; a1[q] = 0.f; }
+#pragma unroll 1
         for (int hh = 0; hh < 4; ++hh) {
             const int h = warp * 4 + hh;
             float d0[NQ], d1[NQ];
@@ -507,34 +537,68 @@ DEVN void idx_score(const Bufs & bf, const Dev * dev, int q0, char * smem) {
         __syncthreads();
         for (int i = tid; i < NQ * nk; i += NT) {
             const int q = i / nk, r = i - q * nk, pos = k0 + r;
-            bf.is[(long long) (q0 + q) * n + pos] = pos < dev->pick.nv[q0 + q] ? sO[q * 64 + r] : -INFINITY;
+            const bool in = pos < P.nv[q0 + q] && (!within || __ldcg(bf.keep + (long long) (Q0 + q) * bf.n_keep + pos / CAND_SIZE));
+            bf.is[(Q0 + q) * st + pos] = in ? sO[q * 64 + r] : -INFINITY;
         }
         __syncthreads();
     }
 }
 
-DEVN void idx_run(const Bufs & bf, Dev * dev, unsigned & gen, int B, char * smem) {
-    const int tid = threadIdx.x, lane = tid & 31, warp = tid >> 5, nblk = gridDim.x, blk = blockIdx.x, K = TOPK;
-    const GpuPick & P = dev->pick;
+// The CAND_BLOCKS blocks of 8 rows with the best row by query q's scores; the newest block always stays. By radix: 11, 11 and 10
+// bits of the last place's score. A block of threads a query
+DEVN void idx_keep(const Bufs & bf, const GpuPick & P, int q, char * smem) {
+    static_assert(CAND_SIZE == 8);
+    const int tid = threadIdx.x, nb = (P.nv[q] + CAND_SIZE - 1) / CAND_SIZE;
+    const float4 * sc = (const float4 *) (bf.is + (long long) (P.q0 + q) * P.stride); uint8_t * keep = bf.keep + (long long) (P.q0 + q) * bf.n_keep;
+    uint32_t * h = (uint32_t *) smem, * sum = h + 2048, * sv = sum + NT; // sv: the bits found so far, places left, places taken by equals
+    const auto best = [&](int i) {
+        if (i == nb - 1) return ~0u;
+        const float4 a = __ldcg(sc + 2 * i), b = __ldcg(sc + 2 * i + 1);
+        return order(fmaxf(fmaxf(fmaxf(a.x, a.y), fmaxf(a.z, a.w)), fmaxf(fmaxf(b.x, b.y), fmaxf(b.z, b.w))));
+    };
+    const bool all = nb <= CAND_BLOCKS;
+    __syncthreads();
+    if (tid == 0) { sv[0] = 0; sv[1] = CAND_BLOCKS; sv[2] = 0; }
+    __syncthreads();
+    for (int pass = 0; pass < 3 && !all; ++pass) {
+        const int s = pass == 0 ? 21 : pass == 1 ? 10 : 0, bins = pass == 2 ? 1024 : 2048;
+        const uint32_t pref = sv[0], known = pass == 0 ? 0 : ~0u << (pass == 1 ? 21 : 10), left = sv[1];
+        __syncthreads();
+        for (int i = tid; i < bins; i += NT) h[i] = 0;
+        __syncthreads();
+        for (int i = tid; i < nb; i += NT) { const uint32_t u = best(i); if ((u & known) == pref) atomicAdd(&h[(u >> s) & (bins - 1)], 1u); }
+        __syncthreads();
+        uint32_t above; const int b = find_bucket(h, bins, left, sum, &above);
+        if (tid == 0) { sv[0] = pref | (uint32_t) b << s; sv[1] = left - above; }
+        __syncthreads();
+    }
+    const uint32_t last = sv[0], left = sv[1];
+    for (int i = tid; i < nb; i += NT) { const uint32_t u = all ? 1u : best(i); keep[i] = all || u > last || (u == last && atomicAdd(&sv[2], 1u) < left); }
+    __syncthreads();
+}
+
+DEVN void idx_run(const Bufs & bf, Dev * dev, unsigned & gen, const GpuPick & P, int l, char * smem) {
+    const int tid = threadIdx.x, lane = tid & 31, warp = tid >> 5, nblk = gridDim.x, blk = blockIdx.x, K = TOPK, B = P.nq; const long long st = P.stride;
+    const bool within = l > CAND_LAYER && P.n > CAND_ALL;
     for (int i = blk * 8 + warp; i < P.n_new; i += nblk * 8) { // keys the card has not seen
         const short4 h = __ldcv((const short4 *) (P.key + (long long) (P.r0 + i) * IDX_D) + lane); const float d = __ldcv(P.key_d + P.r0 + i);
-        quant128(make_float4(h.x * d, h.y * d, h.z * d, h.w * d), bf.key[P.stream] + (long long) (P.r0 + i) * 36);
+        quant128(make_float4(h.x * d, h.y * d, h.z * d, h.w * d), bf.key[P.stream] + (long long) (P.k0 + P.r0 + i) * 36);
     }
     for (int i = blk * 8 + warp; i < B * IDX_H; i += nblk * 8) { // queries, roped by the matmul's writer
-        const float4 v = __ldcg((const float4 *) (bf.f + (long long) (i / IDX_H) * IDX_H * IDX_D + i % IDX_H * IDX_D) + lane);
-        quant128(v, bf.iq + i * 36);
+        const float4 v = __ldcg((const float4 *) (bf.f + (long long) (P.q0 + i / IDX_H) * IDX_H * IDX_D + i % IDX_H * IDX_D) + lane);
+        quant128(v, bf.iq + (P.q0 * IDX_H + i) * 36);
     }
     sync(dev, gen);
     for (int q0 = 0; q0 < B; q0 += 4) switch (min(4, B - q0)) {
-        case 1: idx_score<1>(bf, dev, q0, smem); break;
-        case 2: idx_score<2>(bf, dev, q0, smem); break;
-        case 3: idx_score<3>(bf, dev, q0, smem); break;
-        default: idx_score<4>(bf, dev, q0, smem); break;
+        case 1: idx_score<1>(bf, P, q0, within, smem); break;
+        case 2: idx_score<2>(bf, P, q0, within, smem); break;
+        case 3: idx_score<3>(bf, P, q0, within, smem); break;
+        default: idx_score<4>(bf, P, q0, within, smem); break;
     }
     sync(dev, gen);
     // histogram of the scores' top 11 bits, G blocks a query, three copies in shared memory
     const int G = nblk / B, q = blk % B, gb = blk / B, n = P.n;
-    const float * sc = bf.is + (long long) q * n;
+    const float * sc = bf.is + (P.q0 + q) * st;
     const int i0 = (int) ((long long) n * gb / G), i1 = (int) ((long long) n * (gb + 1) / G);
     uint32_t * sh = (uint32_t *) smem;
     if (gb < G) {
@@ -601,21 +665,23 @@ DEVN void idx_run(const Bufs & bf, Dev * dev, unsigned & gen, int B, char * smem
             __syncthreads();
         }
         for (int i = tid; i < K / 4; i += NT) *(int4 *) (P.out + q * K + 4 * i) = *(const int4 *) (si + 4 * i);
+        __threadfence_system();
     }
 }
 
 // ---- jobs ----
 DEV void host4(float * const y[4], int b, int r, float4 v) { *(float4 *) (y[r / (E / 4)] + b * (E / 4) + r % (E / 4)) = v; }
 
-DEVN void run_att1(const Bufs & bf, Dev * dev, unsigned & gen, const Job & J, char * smem) {
+DEVN void run_att1(const Bufs & bf, Dev * dev, unsigned & gen, const Job & J, char * smem, int pick) { // pick: searches
     const GpuLayer L = bf.layer[J.l];
     const int B = J.B, tid = threadIdx.x, blk = blockIdx.x; const bool yarn = J.l >= 2 && J.l < N_LAYER;
     load_act(J.x, B, E, bf.xq, bf.xd);
-    if (J.a && blk == 0 && tid < (int) sizeof(GpuPick) / 4) ((int *) &dev->pick)[tid] = __ldcv((const int *) J.in + tid);
+    static_assert(sizeof(GpuPick) * N_LANE / 4 <= NT);
+    if (blk == 0 && tid < pick * (int) sizeof(GpuPick) / 4) ((int *) dev->pick)[tid] = __ldcv((const int *) J.in + tid);
     sync(dev, gen);
     float * f = bf.f;
     q6_mul(B, bf.w + L.qkv, E / 256, (J.l < N_LAYER ? QR + D : QR) / 4, bf.xq, E, bf.xd, E / 32, smem, [=] (int c, int G, float4 v) { ((float4 *) (f + c * (QR + D)))[G] = v; });
-    if (J.a) { float * w = bf.iw; q6_mul(B, bf.w + L.ixp, E / 256, IDX_H / 4, bf.xq, E, bf.xd, E / 32, smem, [=] (int c, int G, float4 v) { ((float4 *) (w + c * IDX_H))[G] = v; }); }
+    if (pick) { float * w = bf.iw; q6_mul(B, bf.w + L.ixp, E / 256, IDX_H / 4, bf.xq, E, bf.xd, E / 32, smem, [=] (int c, int G, float4 v) { ((float4 *) (w + c * IDX_H))[G] = v; }); }
     sync(dev, gen);
     float * s8 = (float *) smem;
     for (int u = blk; u < (J.l < N_LAYER ? 2 : 1) * B; u += gridDim.x) { // blocks 0..B-1 finish qr, B..2B-1 the new row (the draft's come from the host)
@@ -629,8 +695,8 @@ DEVN void run_att1(const Bufs & bf, Dev * dev, unsigned & gen, const Job & J, ch
             const float * nw = (const float *) (bf.w + L.kn) + 2 * tid;
             const float2 x = __ldcg((const float2 *) (in + 2 * tid)), w = __ldg((const float2 *) nw);
             float2 v = make_float2(x.x * w.x * k, x.y * w.y * k);
-            if (2 * tid >= D - ROT) v = turn(dev->rope[b][yarn], tid - (D - ROT) / 2, v, false);
-            const long long row = (long long) J.l * RINGG + ((J.p0 + b) & (RINGG - 1));
+            if (2 * tid >= D - ROT) v = turn(dev->step.rope[b][yarn], tid - (D - ROT) / 2, v, false);
+            const long long row = __ldcg(dev->step.win + b) + (long long) J.l * RINGG + (__ldcg(dev->step.pos + b) & (RINGG - 1));
             ((half2 *) (bf.k + row * D))[tid] = __float22half2_rn(v);
             float m = fmaxf(fabsf(v.x), fabsf(v.y)); // 16 threads a scale
 #pragma unroll
@@ -641,14 +707,14 @@ DEVN void run_att1(const Bufs & bf, Dev * dev, unsigned & gen, const Job & J, ch
         }
     }
     sync(dev, gen);
-    if (J.a) {
+    if (pick) {
         q6_mul(B, bf.w + L.ixq, QR / 256, IDX_H * IDX_D / 4, bf.qq, QR, bf.qd, QR / 32, smem, [=] (int c, int G, float4 v) {
             const int d = G * 4 % IDX_D;
-            if (d >= IDX_D - ROT) { const int p = (d - (IDX_D - ROT)) / 2; const float * rp = dev->rope[c][1]; const float2 x = turn(rp, p, make_float2(v.x, v.y), false), y = turn(rp, p + 1, make_float2(v.z, v.w), false); v = make_float4(x.x, x.y, y.x, y.y); }
+            if (d >= IDX_D - ROT) { const int p = (d - (IDX_D - ROT)) / 2; const float * rp = dev->step.rope[c][1]; const float2 x = turn(rp, p, make_float2(v.x, v.y), false), y = turn(rp, p + 1, make_float2(v.z, v.w), false); v = make_float4(x.x, x.y, y.x, y.y); }
             ((float4 *) (f + c * IDX_H * IDX_D))[G] = v;
         });
         sync(dev, gen);
-        idx_run(bf, dev, gen, B, smem);
+        for (int i = 0; i < pick; ++i) idx_run(bf, dev, gen, dev->pick[i], J.l, smem);
     }
 }
 
@@ -657,7 +723,7 @@ DEVN void run_qb(const Bufs & bf, Dev * dev, unsigned & gen, const Job & J, char
     const int lead = (L.ng - J.c) * HEADS_PER_GRP * D / 4; // rows of the groups left to the CPU
     q6_mul(J.B, bf.w + L.qb + GQ6(QR / 256) * lead, QR / 256, J.c * HEADS_PER_GRP * D / 4, bf.qq, QR, bf.qd, QR / 32, smem, [=] (int c, int G, float4 v) {
         const int d = G * 4 % D;
-        if (d >= D - ROT) { const int p = (d - (D - ROT)) / 2; const float * rp = dev->rope[c][yarn]; const float2 x = turn(rp, p, make_float2(v.x, v.y), false), y = turn(rp, p + 1, make_float2(v.z, v.w), false); v = make_float4(x.x, x.y, y.x, y.y); }
+        if (d >= D - ROT) { const int p = (d - (D - ROT)) / 2; const float * rp = dev->step.rope[c][yarn]; const float2 x = turn(rp, p, make_float2(v.x, v.y), false), y = turn(rp, p + 1, make_float2(v.z, v.w), false); v = make_float4(x.x, x.y, y.x, y.y); }
         const float s = 0.04419417382415922f; // 1/sqrt(512)
         ((float4 *) (q + (long long) c * MAXH * D))[G] = make_float4(v.x * s, v.y * s, v.z * s, v.w * s);
     });
@@ -670,6 +736,7 @@ DEVN void run_qb(const Bufs & bf, Dev * dev, unsigned & gen, const Job & J, char
 }
 
 // The lists of picked rows (kept for the layers that share them) and the rows the card does not hold.
+constexpr int NK4 = (MAX_STEP + 3) / 4;
 DEVN void load_rows(const Bufs & bf, Dev * dev, const GpuAttIn * in, int B, char * smem) {
     const int tid = threadIdx.x, gt = blockIdx.x * NT + tid, ng = gridDim.x * NT;
     int n_up = 0, same = 0;
@@ -677,9 +744,9 @@ DEVN void load_rows(const Bufs & bf, Dev * dev, const GpuAttIn * in, int B, char
     __syncthreads();
     n_up = ((int *) smem)[0]; same = ((int *) smem)[1];
     __syncthreads();
-    if (!same) for (int i = gt; i < 2 + B * TOPK / 4; i += ng) {
-        if (i < 2) ((int4 *) dev->nk)[i] = __ldcv((const int4 *) in->nk + i);
-        else ((uint4 *) bf.lst)[i - 2] = __ldcv((const uint4 *) in->lst[0] + (i - 2));
+    if (!same) for (int i = gt; i < NK4 + B * TOPK / 4; i += ng) {
+        if (i < NK4) ((int4 *) dev->nk)[i] = __ldcv((const int4 *) in->nk + i);
+        else ((uint4 *) bf.lst)[i - NK4] = __ldcv((const uint4 *) in->lst[0] + (i - NK4));
     }
     for (int i = gt; i < n_up * (D / 8); i += ng) {
         const int r = i / (D / 8), o = i % (D / 8);
@@ -705,10 +772,10 @@ DEVN void run_att2(const Bufs & bf, Dev * dev, unsigned & gen, const Job & J, ch
     const GpuAttIn * in = (const GpuAttIn *) J.in;
     if (in && !J.same) { load_rows(bf, dev, in, B, smem); sync(dev, gen); } // else the last job's lists hold
     for (int i = gt; i < B * CAP; i += ng) { // every query's rows, window first
-        const int b = i / CAP, j = i % CAP, p = J.b ? J.p0 + B - 1 : J.p0 + b, lo = J.b ? J.a : max(p - (WIN - 1), J.a), nw = p - lo + 1, // b: every query sees rows a .. p0+B-1
+        const int b = i / CAP, j = i % CAP, p = __ldcg((J.b ? dev->step.hi : dev->step.pos) + b), low = __ldcg(dev->step.lo[J.l < DEC_FIRST ? 0 : J.l < N_LAYER ? 1 : 2] + b), lo = J.b ? low : max(p - (WIN - 1), low), nw = p - lo + 1, // b: every query sees its block's rows
              nk = in ? __ldcg(dev->nk + b) : 0;
         if (j == 0) dev->na[b] = nw + nk;
-        if (j < nw) bf.dl[i] = J.l * RINGG + ((lo + j) & (RINGG - 1)); else if (j < nw + nk) bf.dl[i] = N_ALL * RINGG + __ldcg(bf.lst + b * TOPK + j - nw);
+        if (j < nw) bf.dl[i] = __ldcg(dev->step.win + b) + J.l * RINGG + ((lo + j) & (RINGG - 1)); else if (j < nw + nk) bf.dl[i] = bf.pool0 + __ldcg(bf.lst + b * TOPK + j - nw);
     }
     sync(dev, gen);
     const float * sink = (const float *) (bf.w + L.sink) + off * HEADS_PER_GRP;
@@ -739,12 +806,7 @@ DEVN void run_att2(const Bufs & bf, Dev * dev, unsigned & gen, const Job & J, ch
             const int8_t * q = bf.gq + g * GRP_IN; const float * d = bf.gd + g * (GRP_IN / 32);
             const auto out = [=] (int c, int G, float4 v) { ((float4 *) (oa + c * (N_GRP * GRP_OUT)))[G] = v; };
             const char * w = bf.w + L.woa + GQ6(GRP_IN / 256) * (size_t) (off * per); constexpr int sq = N_GRP * GRP_IN, sd = sq / 32, nb = GRP_IN / 256;
-            switch (B) {
-                case 1: q6_fit<1>(w, nb, a, e, q, sq, d, sd, smem, out); break; case 2: q6_fit<2>(w, nb, a, e, q, sq, d, sd, smem, out); break;
-                case 3: q6_fit<3>(w, nb, a, e, q, sq, d, sd, smem, out); break; case 4: q6_fit<4>(w, nb, a, e, q, sq, d, sd, smem, out); break;
-                case 5: q6_fit<5>(w, nb, a, e, q, sq, d, sd, smem, out); break; case 6: q6_fit<6>(w, nb, a, e, q, sq, d, sd, smem, out); break;
-                case 7: q6_fit<7>(w, nb, a, e, q, sq, d, sd, smem, out); break; default: q6_fit<8>(w, nb, a, e, q, sq, d, sd, smem, out); break;
-            }
+            q6_range(B, w, nb, a, e, q, sq, d, sd, smem, out);
         }
     }
     sync(dev, gen);
@@ -761,7 +823,7 @@ DEVN void run_att2(const Bufs & bf, Dev * dev, unsigned & gen, const Job & J, ch
 DEVN void run_shexp(const Bufs & bf, Dev * dev, unsigned & gen, const Job & J, char * smem) {
     const GpuLayer L = bf.layer[J.l]; const int B = J.B, tid = threadIdx.x, blk = blockIdx.x;
     load_act(J.x, B, E, bf.xq, bf.xd);
-    if (blk == 0 && tid < 2) ((float4 *) dev->cx)[tid] = __ldcv((const float4 *) J.in + tid);
+    if (blk == 0 && tid < NK4) ((float4 *) dev->cx)[tid] = __ldcv((const float4 *) J.in + tid);
     sync(dev, gen);
     float * f = bf.f;
     q6_mul(B, bf.w + L.ug, E / 256, 2 * FF / 4, bf.xq, E, bf.xd, E / 32, smem, [=] (int c, int G, float4 v) { ((float4 *) (f + c * 2 * FF))[G] = v; });
@@ -769,7 +831,7 @@ DEVN void run_shexp(const Bufs & bf, Dev * dev, unsigned & gen, const Job & J, c
     for (int u = blk * (NT / 32) + (tid >> 5); u < B * (FF / 32); u += gridDim.x * (NT / 32)) {
         const int b = u / (FF / 32), r = u % (FF / 32) * 32 + (tid & 31); const float k = __ldcg(dev->cx + b), * h = f + b * 2 * FF + r;
         const float g = fminf(__ldcg(h + FF) * k, CLAMP), v = fmaxf(-CLAMP, fminf(CLAMP, __ldcg(h) * k));
-        quant32(g / (1.f + expf(-g)) * v, bf.gq + b * FF + (r & ~31), bf.gd + b * (FF / 32) + r / 32);
+        quant32(g / (1.f + __expf(-g)) * v, bf.gq + b * FF + (r & ~31), bf.gd + b * (FF / 32) + r / 32);
     }
     sync(dev, gen);
     float * y0 = J.y[0], * y1 = J.y[1], * y2 = J.y[2], * y3 = J.y[3];
@@ -781,19 +843,26 @@ __global__ void __launch_bounds__(NT, 3) k_persist(Mbox * mbox, Dev * dev, Bufs 
     __shared__ int s_exit;
     const int tid = threadIdx.x, nblk = gridDim.x;
     unsigned gen = 0;
+    int last_type = J_EXIT, last_l = 0;
     for (int n = 1; ; ++n) {
         if (tid == 0) { // block 0 waits for a job and publishes it
             if (blockIdx.x == 0) {
-                int s = mbox->seq; bool quit = false; unsigned long long t0 = gpu_ns();
+                int s = mbox->seq; bool quit = false, near = false; unsigned long long t0 = gpu_ns();
+                // After J_SHEXP / J_ENGRAM / layers 2..11 J_ATT, CPUs run MoE for ~1-4.5 ms: avoid PCIe snoops into Node 1 DRAM.
+                const bool moe_next = (last_type == J_SHEXP && last_l < N_LAYER) || last_type == J_ENGRAM ||
+                                      ((last_type == J_ATT || last_type == J_ATT2) && last_l >= 2 && last_l < 12);
+                const unsigned long long poll_ns = moe_next ? 15000ull : 2000ull;
                 for (int polls = 1; s == last; ++polls) {
-                    if ((polls & 255) == 0 && gpu_ns() - t0 > idle_ns) { // exit unless a job came in after state = 0 was visible
+                    const unsigned long long now = gpu_ns();
+                    if (now - t0 > idle_ns) { // exit unless a job came in after state = 0 was visible
                         mbox->state = 0; __threadfence_system();
                         s = mbox->seq;
                         if (s == last) { quit = true; break; }
                         mbox->state = 1; __threadfence_system();
                         break;
                     }
-                    s = mbox->seq;
+                    if (now - t0 > 15000ull && !near) while (gpu_ns() - now < poll_ns) { }
+                    const long long v = *(volatile long long *) &mbox->seq; s = (int) v; near = (int) (v >> 32) == last + 1;
                 }
                 if (quit) dev->job.type = J_EXIT;
                 else {
@@ -820,11 +889,16 @@ __global__ void __launch_bounds__(NT, 3) k_persist(Mbox * mbox, Dev * dev, Bufs 
         if (tid == 0 && blockIdx.x == 0) mbox->t[0][seq & 255] = gpu_ns();
         switch (J.type) {
             case J_STEP:
-                for (int i = blockIdx.x * NT + tid; i < J.B * 2 * ROT / 4; i += nblk * NT) ((float4 *) dev->rope[0][0])[i] = __ldcv((const float4 *) J.in + i);
+                for (int i = blockIdx.x * NT + tid; i < (int) (offsetof(GpuStep, rope) / 16) + J.B * 2 * ROT / 4; i += nblk * NT) ((float4 *) &dev->step)[i] = __ldcv((const float4 *) J.in + i);
                 sync(dev, gen);
                 break;
-            case J_ATT1: run_att1(bf, dev, gen, J, smem); break;
+            case J_ATT1: run_att1(bf, dev, gen, J, smem, J.a); break;
             case J_ATT2: run_att2(bf, dev, gen, J, smem); break;
+            case J_ATT:
+                run_att1(bf, dev, gen, J, smem, 0);
+                run_qb(bf, dev, gen, J, smem);
+                run_att2(bf, dev, gen, J, smem);
+                break;
             case J_SHEXP: run_shexp(bf, dev, gen, J, smem); break;
             case J_ROWS: load_rows(bf, dev, (const GpuAttIn *) J.in, 0, smem); sync(dev, gen); break;
             case J_ENGRAM: {
@@ -844,12 +918,13 @@ __global__ void __launch_bounds__(NT, 3) k_persist(Mbox * mbox, Dev * dev, Bufs 
                 break;
             }
         }
-        __threadfence_system();
+        if (J.type != J_STEP && J.type != J_ROWS && J.type != J_ATT1) __threadfence_system(); // the others wrote to the host; the picks have their own
         __syncthreads();
         if (J.type == J_ATT1) { // the picks are out: the host may go on while the queries are made
             sync(dev, gen);
             if (tid == 0 && blockIdx.x == 0) { mbox->done = seq; __threadfence_system(); }
             run_qb(bf, dev, gen, J, smem);
+            if (J.l == CAND_LAYER) for (int i = 0; i < J.a; ++i) if (const int q = (int) blockIdx.x - dev->pick[i].q0; dev->pick[i].n > CAND_ALL && q >= 0 && q < dev->pick[i].nq) idx_keep(bf, dev->pick[i], q, smem); // its scores are still there
             sync(dev, gen);
             if (tid == 0 && blockIdx.x == 0) mbox->t[1][seq & 255] = gpu_ns();
         } else {
@@ -857,6 +932,7 @@ __global__ void __launch_bounds__(NT, 3) k_persist(Mbox * mbox, Dev * dev, Bufs 
             if (tid == 0 && blockIdx.x == 0) { mbox->t[1][seq & 255] = gpu_ns(); mbox->done = seq; __threadfence_system(); }
         }
         STAGES(if (tid == 0 && blockIdx.x == 0) { const int k = J.type, n = dev->ns; for (int i = 0; i < n; ++i) mbox->st[k][i] += dev->st[i] - dev->st[0]; mbox->st[k][n] += gpu_ns() - dev->st[0]; mbox->ns[k] += 1; mbox->st[k][39] = n; })
+        last_type = J.type; last_l = J.l;
         last = seq;
     }
 }
@@ -868,10 +944,10 @@ namespace rx {
 struct Gpu {
     GpuConf c; int nblk = 0;
     Mbox * mb = nullptr, * mb_dev = nullptr;
-    Dev * dev = nullptr; Bufs b{}; GpuMisc misc{};
+    Dev * dev = nullptr; Bufs b{}, bs{}; GpuMisc misc{}; bool shared = false; int head_ng = 0; // bs: the layout for several chats
     char * w = nullptr, * image = nullptr; GpuLayer * layers = nullptr;
     cudaStream_t st{}; cudaEvent_t ev{};
-    int seq = 0, B = 0, p0 = 0; void (* first)(void *) = nullptr; void * first_arg = nullptr; bool up = false; unsigned char kind[256] = {};
+    int seq = 0, B = 0; void (* first)(void *) = nullptr; void * first_arg = nullptr; bool up = false; unsigned char kind[256] = {};
 };
 
 static const char * g_err = nullptr;
@@ -900,6 +976,25 @@ void gpu_unpin(const void * p) { const cudaError_t e = cudaHostUnregister((void 
 const void * gpu_dev(const void * h) { void * d = nullptr; return cudaHostGetDevicePointer(&d, (void *) h, 0) == cudaSuccess ? d : nullptr; }
 void gpu_free_mem(size_t * f, size_t * t) { cudaMemGetInfo(f, t); }
 
+// the buffers of a layout: steps of B tokens, windows of `lanes` chats
+template <class Mem> static void buffers(Bufs & b, const GpuConf & c, size_t B, int lanes, const Mem & mem) { // one chat: scores for LANE_STEP tokens of the longest context, more in shorter ones
+    b.xq = (int8_t *) mem(B * E); b.xd = (float *) mem(B * E / 32 * 4);
+    b.f = (float *) mem(B * 2 * FF * 4);
+    b.qq = (int8_t *) mem(B * QR); b.qd = (float *) mem(B * QR / 32 * 4);
+    b.q = (float *) mem(B * MAXH * D * 4); b.o = (float *) mem(B * MAXH * D * 4); b.sc = (float *) mem(B * MAXH * CAP * 4);
+    b.gq = (int8_t *) mem(B * N_GRP * GRP_IN); b.gd = (float *) mem(B * N_GRP * GRP_IN / 32 * 4); b.oa = (float *) mem(B * N_GRP * GRP_OUT * 4);
+    b.dl = (uint32_t *) mem(B * CAP * 4); b.lst = (uint32_t *) mem(B * TOPK * 4);
+    b.pool0 = lanes * GPU_WIN;
+    b.k = (half *) mem((size_t) (b.pool0 + c.pool_rows) * D * 2); b.k8 = (int *) mem((size_t) (b.pool0 + c.pool_rows) * (16 + D / 4) * 4);
+    b.q8 = (int *) mem(B * MAXH * (16 + D / 4) * 4);
+    b.iq = (int *) mem(B * IDX_H * 36 * 4); b.iw = (float *) mem(B * IDX_H * 4);
+    if (c.keys) {
+        const size_t r1 = c.keys * 2 / 5;
+        b.is = (float *) mem((lanes > 1 ? B : (size_t) LANE_STEP) * (r1 + 8) * 4); b.n_keep = (int) (r1 / CAND_SIZE) + 1; b.keep = (uint8_t *) mem(B * (size_t) b.n_keep);
+        b.cidx = (int *) mem((size_t) LANE_STEP * MAX_CAND * 4); b.cu = (uint32_t *) mem((size_t) LANE_STEP * MAX_CAND * 4); b.dout = (int *) mem((size_t) LANE_STEP * TOPK * 4);
+    }
+}
+
 Gpu * gpu_open(const GpuConf & c, const char ** err) {
     Gpu * g = new Gpu; g->c = c;
     try {
@@ -914,30 +1009,35 @@ Gpu * gpu_open(const GpuConf & c, const char ** err) {
         g->image = (char *) gpu_pin_alloc(c.weights, 1);
         if (!g->image || !g->mb) { g_err = "no pinned memory"; throw 1; }
         const auto mem = [&](size_t n) { void * p; OK(cudaMalloc(&p, n)); OK(cudaMemset(p, 0, n)); return p; };
-        Bufs & b = g->b; constexpr size_t B = MAX_STEP;
         g->dev = (Dev *) mem(sizeof(Dev));
-        b.w = g->w;
-        b.xq = (int8_t *) mem(B * E); b.xd = (float *) mem(B * E / 32 * 4);
-        b.f = (float *) mem(B * 2 * FF * 4);
-        b.qq = (int8_t *) mem(B * QR); b.qd = (float *) mem(B * QR / 32 * 4);
-        b.q = (float *) mem(B * MAXH * D * 4); b.o = (float *) mem(B * MAXH * D * 4); b.sc = (float *) mem(B * MAXH * CAP * 4);
-        b.gq = (int8_t *) mem(B * N_GRP * GRP_IN); b.gd = (float *) mem(B * N_GRP * GRP_IN / 32 * 4); b.oa = (float *) mem(B * N_GRP * GRP_OUT * 4);
-        b.dl = (uint32_t *) mem(B * CAP * 4); b.lst = (uint32_t *) mem(B * TOPK * 4);
-        b.k = (half *) mem((size_t) (N_ALL * RINGG + c.pool_rows) * D * 2); b.k8 = (int *) mem((size_t) (N_ALL * RINGG + c.pool_rows) * (16 + D / 4) * 4);
-        b.q8 = (int *) mem(B * MAXH * (16 + D / 4) * 4);
-        b.iq = (int *) mem(B * IDX_H * 36 * 4); b.iw = (float *) mem(B * IDX_H * 4);
+        g->b.w = g->w;
         if (c.keys) { // streams 0..2 hold half a row a token, stream 3 a whole one
             const size_t r1 = c.keys * 2 / 5, r2 = r1 / 2; int * k = (int *) mem((r1 + 3 * r2) * 144);
-            for (int s = 0; s < 3; ++s) b.key[s] = k + r2 * 36 * s;
-            b.key[3] = k + r2 * 36 * 3;
-            b.is = (float *) mem(B * r1 * 4);
-            b.cidx = (int *) mem(B * MAX_CAND * 4); b.cu = (uint32_t *) mem(B * MAX_CAND * 4); b.dout = (int *) mem(B * TOPK * 4);
+            for (int s = 0; s < 3; ++s) g->b.key[s] = k + r2 * 36 * s;
+            g->b.key[3] = k + r2 * 36 * 3;
         }
-        g->layers = (GpuLayer *) mem(sizeof(GpuLayer) * N_ALL); b.layer = g->layers;
+        g->bs = g->b;
+        buffers(g->b, c, SOLO_STEP, 1, mem);
+        g->layers = (GpuLayer *) mem(sizeof(GpuLayer) * N_ALL); g->b.layer = g->bs.layer = g->layers;
     } catch (int) { if (err) *err = g_err; return nullptr; } // the process gives up or goes on without the card
     return g;
 }
 void gpu_close(Gpu * g) { if (g) { gpu_stop(g); cudaDeviceReset(); } }
+
+size_t gpu_share_bytes(const Gpu * g) {
+    size_t at = 0; Bufs b = g->bs;
+    buffers(b, g->c, MAX_STEP, N_LANE, [&](size_t n) { at = (at + n + 255) & ~(size_t) 255; return (void *) nullptr; });
+    return at;
+}
+void gpu_share(Gpu * g, bool on, int head_ng) {
+    gpu_stop(g);
+    const size_t n = gpu_share_bytes(g), off = (g->c.weights - n) & ~(size_t) 255;
+    if (on) {
+        if ((size_t) g->misc.head + gq6_group(E / 256) * (size_t) head_ng > off) { fprintf(stderr, "gpu: no room for several chats\n"); abort(); }
+        size_t at = off; buffers(g->bs, g->c, MAX_STEP, N_LANE, [&](size_t k) { void * p = g->w + at; at = (at + k + 255) & ~(size_t) 255; return p; });
+    } else if (cudaMemcpy(g->w + off, g->image + off, g->c.weights - off, cudaMemcpyHostToDevice) != cudaSuccess) { fprintf(stderr, "gpu: upload failed\n"); abort(); }
+    g->shared = on; g->misc.head_ng = head_ng;
+}
 
 char * gpu_block(Gpu * g) { return g->w; }
 char * gpu_image(Gpu * g) { return g->image; }
@@ -952,7 +1052,7 @@ static void launch(Gpu * g) {
     cudaMemsetAsync(g->dev, 0, offsetof(Dev, B), g->st); // counters; the lists and ropes stay
     g->mb->state = 1;
     __sync_synchronize();
-    const cudaError_t e = (cudaFuncSetAttribute(k_persist, cudaFuncAttributeMaxDynamicSharedMemorySize, SMEM), k_persist<<<g->nblk, NT, SMEM, g->st>>>(g->mb_dev, g->dev, g->b, g->misc, g->mb->done, 100000000ull), cudaGetLastError());
+    const cudaError_t e = (cudaFuncSetAttribute(k_persist, cudaFuncAttributeMaxDynamicSharedMemorySize, SMEM), k_persist<<<g->nblk, NT, SMEM, g->st>>>(g->mb_dev, g->dev, g->shared ? g->bs : g->b, g->misc, g->mb->done, 100000000ull), cudaGetLastError());
     if (e != cudaSuccess) { fprintf(stderr, "gpu: launch: %s\n", cudaGetErrorString(e)); abort(); }
     cudaEventRecord(g->ev, g->st);
     cudaStreamQuery(g->st); // submit
@@ -975,20 +1075,22 @@ static int post(Gpu * g, const Job & j) {
     return s;
 }
 
-int gpu_step(Gpu * g, int B, int p0, const float * r) { g->B = B; g->p0 = p0; Job j{}; j.type = J_STEP; j.B = B; j.p0 = p0; j.in = gpu_dev(r); return post(g, j); }
-int gpu_att1(Gpu * g, int l, const char * x, const GpuPick * p, int groups) { Job j{}; j.type = J_ATT1; j.c = groups; j.l = l; j.B = g->B; j.p0 = g->p0; j.x = (const char *) gpu_dev(x); j.a = p != nullptr; j.in = p ? gpu_dev(p) : nullptr; return post(g, j); }
+void gpu_soon(Gpu * g) { g->mb->soon = g->seq + 1; }
+int gpu_step(Gpu * g, int B, const GpuStep * s) { g->B = B; Job j{}; j.type = J_STEP; j.B = B; j.in = gpu_dev(s); return post(g, j); }
+int gpu_att1(Gpu * g, int l, const char * x, const GpuPick * p, int picks, int groups) { Job j{}; j.type = J_ATT1; j.c = groups; j.l = l; j.B = g->B; j.x = (const char *) gpu_dev(x); j.a = p ? picks : 0; j.in = p ? gpu_dev(p) : nullptr; return post(g, j); }
 static void ys(Job & j, float * const y[4]) { for (int k = 0; k < 4; ++k) j.y[k] = (float *) gpu_dev(y[k]); }
-int gpu_att2(Gpu * g, int l, const GpuAttIn * in, int lo, float * const y[4], int groups, bool block) { Job j{}; j.type = J_ATT2; j.b = block; j.c = groups; j.l = l; j.B = g->B; j.p0 = g->p0; j.a = lo; j.in = in ? gpu_dev(in) : nullptr; j.same = in && in->same; ys(j, y); return post(g, j); }
+int gpu_att2(Gpu * g, int l, const GpuAttIn * in, float * const y[4], int groups, bool block) { Job j{}; j.type = J_ATT2; j.b = block; j.c = groups; j.l = l; j.B = g->B; j.in = in ? gpu_dev(in) : nullptr; j.same = in && in->same; ys(j, y); return post(g, j); }
+int gpu_att(Gpu * g, int l, const char * x, const GpuAttIn * in, float * const y[4], int groups) { Job j{}; j.type = J_ATT; j.b = 0; j.c = groups; j.l = l; j.B = g->B; j.x = (const char *) gpu_dev(x); j.in = in ? gpu_dev(in) : nullptr; j.same = in && in->same; ys(j, y); return post(g, j); }
 int gpu_shexp(Gpu * g, int l, const char * x, const float * cx, float * const y[4]) { Job j{}; j.type = J_SHEXP; j.l = l; j.B = g->B; j.x = (const char *) gpu_dev(x); j.in = gpu_dev(cx); ys(j, y); return post(g, j); }
 int gpu_engram(Gpu * g, int e, const char * x, float * const y[4], int part, int parts) {
     const int n = (S + 1) * E / 4; Job j{}; j.type = J_ENGRAM; j.l = e; j.B = g->B; j.x = (const char *) gpu_dev(x); j.a = n * part / parts; j.b = n * (part + 1) / parts - j.a; ys(j, y); return post(g, j);
 }
-int gpu_head(Gpu * g, const char * x, float * y, int ld) { Job j{}; j.type = J_HEAD; j.B = g->B; j.x = (const char *) gpu_dev(x); j.y[0] = (float *) gpu_dev(y); j.c = ld; return post(g, j); }
+int gpu_head(Gpu * g, const char * x, int B, float * y, int ld) { Job j{}; j.type = J_HEAD; j.B = B; j.x = (const char *) gpu_dev(x); j.y[0] = (float *) gpu_dev(y); j.c = ld; return post(g, j); }
 int gpu_rows(Gpu * g, const GpuAttIn * in) { Job j{}; j.type = J_ROWS; j.in = gpu_dev(in); return post(g, j); }
 bool gpu_done(Gpu * g, int job) { return g->mb->done - job >= 0; }
 void gpu_wait(Gpu * g, int job) { while (g->mb->done - job < 0) __builtin_ia32_pause(); }
 int gpu_last(Gpu * g) { return g->seq; }
-void gpu_stages(Gpu * g, bool print) { for (int k = 1; k < 8; ++k) { if (print && g->mb->ns[k]) { printf("    card job %d:", k); double p = 0; const int n = (int) g->mb->st[k][39]; for (int i = 1; i <= n; ++i) { const double v = (double) g->mb->st[k][i] / g->mb->ns[k] * 1e-3; printf(" %.1f", v - p); p = v; } printf("  = %.1f us\n", p); } g->mb->ns[k] = 0; for (int i = 0; i < 40; ++i) g->mb->st[k][i] = 0; } }
+void gpu_stages(Gpu * g, bool print) { for (int k = 1; k < 9; ++k) { if (print && g->mb->ns[k]) { printf("    card job %d:", k); double p = 0; const int n = (int) g->mb->st[k][39]; for (int i = 1; i <= n; ++i) { const double v = (double) g->mb->st[k][i] / g->mb->ns[k] * 1e-3; printf(" %.1f", v - p); p = v; } printf("  = %.1f us\n", p); } g->mb->ns[k] = 0; for (int i = 0; i < 40; ++i) g->mb->st[k][i] = 0; } }
 int gpu_kind(Gpu * g, int job) { return g->kind[job & 255]; }
 void gpu_times(Gpu * g, int job, double * t0, double * t1) { *t0 = (double) g->mb->t[0][job & 255] * 1e-3; *t1 = (double) g->mb->t[1][job & 255] * 1e-3; }
 void gpu_first(Gpu * g, void (* f)(void *), void * arg) { g->first = f; g->first_arg = arg; }

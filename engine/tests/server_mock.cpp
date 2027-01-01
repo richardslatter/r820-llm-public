@@ -2,6 +2,7 @@
 //   reply, delay (ms a step), draft (tokens a step), read_ms (per 2048 prompt tokens), eos (false: goes on to the limit), throw, throw_at (step),
 //   keep_eos (the end token is not handed over), next (true: the script is for the next request)
 //   server_mock vocab.gguf [port] [n_ctx] [api_key] [slot dir] [keepalive s]
+#include "../src/fiber.h"
 #include "../src/json.h"
 #include "../src/server.h"
 #include <chrono>
@@ -12,14 +13,26 @@
 using namespace rx;
 
 struct MockSession : Session {
-    const Tokenizer & tok; const int ctx; std::vector<int32_t> held; Json next; const std::thread::id owner = std::this_thread::get_id(); bool inside = false; int calls = 0;
+    const Tokenizer & tok; const int ctx; std::vector<int32_t> held; Json next; const std::thread::id owner = std::this_thread::get_id(); int calls = 0;
+    struct Job { std::unique_ptr<Fiber> fiber; std::vector<int32_t> held; bool inside = false; }; std::vector<std::unique_ptr<Job>> jobs; Job * job = nullptr;
     MockSession(const Tokenizer & t, int c) : tok(t), ctx(c) {}
     static void need(bool ok, const char * what) { if (!ok) { fprintf(stderr, "MOCK: %s\n", what); abort(); } }
     void mine() const { need(std::this_thread::get_id() == owner, "called from another thread"); }
-    static void nap(double ms) { if (ms > 0) std::this_thread::sleep_for(std::chrono::duration<double, std::milli>(ms)); }
+    void nap(double ms) { // the others go on meanwhile
+        if (ms > 0) std::this_thread::sleep_for(std::chrono::duration<double, std::milli>(ms));
+        if (Job * j = job) { j->held.swap(held); j->fiber->yield(); }
+    }
+    void start(std::function<void()> f) override { mine(); jobs.push_back(std::make_unique<Job>()); jobs.back()->fiber = std::make_unique<Fiber>(std::move(f)); jobs.back()->held = held; }
+    int  running() const override { return (int) jobs.size(); }
+    void aside(const std::function<void()> & f) override { f(); }
+    void pump() override {
+        mine(); std::vector<int32_t> first;
+        for (size_t i = 0; i < jobs.size(); ++i) { job = jobs[i].get(); std::vector<int32_t> keep; keep.swap(held); held.swap(job->held); const bool last = jobs.size() == 1; job->fiber->resume(); if (job->fiber->done() && last) keep = held; held.swap(keep); job = nullptr; }
+        std::erase_if(jobs, [](auto & j) { return j->fiber->done(); });
+    }
 
     Stop generate(GenRequest & r, GenStats & st, const std::function<bool(int, int, int)> & on_prompt, const std::function<bool(const TokenOut *, int)> & on_tokens) override {
-        mine(); need(!inside, "called while it runs"); inside = true;
+        mine(); bool none = false; bool & inside = job ? job->inside : none; need(!inside, "called while it runs"); inside = true;
         struct Out { bool & b; ~Out() { b = false; } } out{inside};
         ++calls;
         need(!r.prompt.empty() && (int) r.prompt.size() < ctx, "a prompt of the wrong length came through");
@@ -71,7 +84,7 @@ struct MockSession : Session {
                 }
                 v.push_back(o);
             }
-            st.predicted_n += (int) v.size();
+            st.predicted_n += (int) v.size(); st.held = (int) (held.size() + v.size());
             if (draft > 1) { st.draft_n += draft - 1; st.draft_accepted += std::max(0, (int) v.size() - 1); }
             for (auto & o : v) held.push_back(o.tok);
             if (!v.empty() && !on_tokens(v.data(), (int) v.size())) return Stop::Caller;
@@ -106,7 +119,7 @@ int main(int argc, char ** argv) {
     MockSession s(*tok, std::stoi(arg(3, "1048576")));
     ServerConfig c;
     c.port = std::stoi(arg(2, "0")); c.api_key = arg(4, ""); c.slot_save_path = arg(5, ""); c.keepalive_s = std::stoi(arg(6, "15"));
-    c.vision = getenv("VISION") != nullptr; c.model_path = "/models/test.gguf"; c.chat_template = "{# template #}"; c.build = "test"; c.n_params = 748494643824; c.model_size = 499270358480;
+    c.vision = getenv("VISION") != nullptr; c.chats = getenv("CHATS") ? atoi(getenv("CHATS")) : 1; c.origins = getenv("ORIGINS") ? getenv("ORIGINS") : "*"; c.model_path = "/models/test.gguf"; c.chat_template = "{# template #}"; c.build = "test"; c.n_params = 748494643824; c.model_size = 499270358480;
     c.on_listen = [](int port) { fprintf(stderr, "PORT %d\n", port); };
     const int code = run_server(c, s, *tok);
     fprintf(stderr, "MOCK: %d generations, exit %d\n", s.calls, code);

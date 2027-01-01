@@ -33,13 +33,16 @@ private:
 class Vision {                          // the encoder's weights
 public:
     Vision(const std::string & gguf, Pool & pool);
+    ~Vision();
+    Vision(const Vision &) = delete;
     const char * weights() const { return w_; }            // pinned, P_VIS bytes
     void first_row(const Picture & p, int t, float * out) const; // patch t before the first layer: [V_W]
     static void turns(int n, float * out);                 // [n][cos 16, sin 16] of lines or columns 0 .. n-1
     void finish(Picture & p, const uint16_t * joined) const; // the card's rows [lines][columns][E] -> p.rows
 private:
     char * w_ = nullptr;
-    std::vector<float> patch_, bias_;                      // [3 * 14 * 14][V_W], [V_W]
+    float * patch_ = nullptr; size_t patch_bytes_ = 0;     // 64-byte aligned [3 * 14 * 14][V_W]
+    std::vector<float> bias_;                              // [V_W]
     std::vector<uint16_t> start_, line_, end_;
 };
 

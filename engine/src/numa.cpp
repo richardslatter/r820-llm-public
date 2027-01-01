@@ -116,6 +116,7 @@ void Pool::worker(int t) {
 void Pool::run(const std::function<void(int)> & f) {
     static thread_local bool pinned = false;
     if (!pinned) { pin_thread(0); pinned = true; }
+    _mm_setcsr(_mm_getcsr() | 0x8040); // denormals are zero, as on the other threads; every fiber has its own setting
     job_ = &f;
     gen_.fetch_add(1);
     if (sleepers_.load() > 0) futex_wake(gen_);

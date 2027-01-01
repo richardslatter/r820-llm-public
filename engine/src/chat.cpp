@@ -76,10 +76,6 @@ std::string repr(const Json & j) {
 }
 std::string text_or_empty(const Json * p) { return truthy(p) ? text(p) : std::string(); }
 
-void no_image(const std::string & s) {
-    if (s.find(IMG) != std::string::npos) fail("Text block contains image placeholder " + std::string(IMG) + ". Images should be separate content blocks.");
-}
-
 std::string qualified_name(const Json * name, const Json * ns) {
     if (ns && ns->is_obj()) ns = get(*ns, "name");
     std::string n = text(name), space = text(ns);
@@ -94,12 +90,12 @@ std::string qualified_name(const Json * name, const Json * ns) {
 }
 
 void render_tools(std::string & o, const Json & tools) {
-    o += "## Tools\n\nYou have access to a set of tools to help answer the user's question. You can invoke tools by writing a \"<｜DSML｜ calls>\" block like the following:\n\n"
-         "<｜DSML｜ calls>\n<｜DSML｜ invoke name=\"$TOOL_NAME\">\n<｜DSML｜ parameter name=\"$PARAMETER_NAME\" string=\"true|false\">$PARAMETER_VALUE</｜DSML｜ parameter>\n...\n"
-         "</｜DSML｜ invoke>\n<｜DSML｜ invoke name=\"$TOOL_NAME2\">\n...\n</｜DSML｜ invoke>\n</｜DSML｜ calls>\n\n"
+    o += "## Tools\n\nYou have access to a set of tools to help answer the user's question. You can invoke tools by writing a \"<\xfe｜DSML｜ calls>\" block like the following:\n\n"
+         "<\xfe｜DSML｜ calls>\n<\xfe｜DSML｜ invoke name=\"$TOOL_NAME\">\n<\xfe｜DSML｜ parameter name=\"$PARAMETER_NAME\" string=\"true|false\">$PARAMETER_VALUE</\xfe｜DSML｜ parameter>\n...\n"
+         "</\xfe｜DSML｜ invoke>\n<\xfe｜DSML｜ invoke name=\"$TOOL_NAME2\">\n...\n</\xfe｜DSML｜ invoke>\n</\xfe｜DSML｜ calls>\n\n"
          "String parameters should be specified as is and set `string=\"true\"`. For all other types (numbers, booleans, arrays, objects), pass the value in JSON format and set `string=\"false\"`.\n\n"
-         "If thinking_mode is enabled (triggered by <think>), you MUST output your complete reasoning inside <think>...</think> BEFORE any tool calls or final response.\n\n"
-         "Otherwise, output directly after </think> with tool calls or final response.\n\n### Available Tool Schemas\n\n";
+         "If thinking_mode is enabled (triggered by \xfe<think>), you MUST output your complete reasoning inside \xfe<think>...\xfe</think> BEFORE any tool calls or final response.\n\n"
+         "Otherwise, output directly after \xfe</think> with tool calls or final response.\n\n### Available Tool Schemas\n\n";
     bool line = false;
     for (const Json & tool : tools.arr()) {
         const Json * f = tool.find("function");
@@ -135,6 +131,7 @@ struct Block { // one content block of a user message
     const Json * raw = nullptr;                          // as sent, or
     const Json * content = nullptr, * id = nullptr;      // a tool result, or
     const Json * plain = nullptr;                        // the text of a message
+    bool varies = false;                                 // what stands before it is the same in other chats
     std::string type() const { return raw ? text(raw->is_obj() ? get(*raw, "type") : nullptr) : content ? "tool_result" : "text"; }
     const Json * result() const { return raw ? get(*raw, "content") : content; }
     std::string result_id() const { return text(raw ? get(*raw, "tool_use_id") : id); }
@@ -173,7 +170,7 @@ std::string joined_text(const Json & blocks, Urls & urls) {
     for (const Json & b : blocks.arr()) {
         const std::string t = text(b.is_obj() ? get(b, "type") : nullptr);
         std::string s;
-        if (t == "text") { s = text_or_empty(get(b, "text")); no_image(s); }
+        if (t == "text") { s = text_or_empty(get(b, "text")); }
         else if (is_image(t)) s = image_mark(b, urls);
         else continue;
         if (sep) o += "\n\n";
@@ -190,7 +187,7 @@ void render_result(std::string & o, const Json * content, Urls & urls) {
             if (sep) o += "\n\n";
             sep = true;
             const std::string t = text(s.is_obj() ? get(s, "type") : nullptr);
-            if (t == "text") { const std::string x = text_or_empty(get(s, "text")); no_image(x); o += x; }
+            if (t == "text") o += text_or_empty(get(s, "text"));
             else if (is_image(t)) o += image_mark(s, urls);
             else o += "[Unsupported " + t + "]";
         }
@@ -199,31 +196,36 @@ void render_result(std::string & o, const Json * content, Urls & urls) {
     o += "</tool_result>";
 }
 
+std::string grounded(std::string s) { // the eight markers the model writes around places in a picture
+    for (const char * m : {"<｜/polygon｜>", "<｜polygon｜>", "<｜/point｜>", "<｜point｜>", "<｜/box｜>", "<｜box｜>", "<｜/ref｜>", "<｜ref｜>"})
+        if (size_t k = s.find(m); k != s.npos) {
+            std::string o; size_t from = 0; o.reserve(s.size() + s.size() / 8);
+            for (; k != s.npos; k = s.find(m, from + strlen(m))) { o.append(s, from, k - from) += '\xfe'; from = k; }
+            s = std::move(o.append(s, from));
+        }
+    return s;
+}
+
 void render_calls(std::string & o, const Json & calls) {
-    o += "\n\n<｜DSML｜ calls>\n";
+    o += "\n\n<\xfe｜DSML｜ calls>\n";
     for (const Json & tc : calls.arr()) {
         const Json * f = tc.find("function");
         const Json & fn = f ? *f : tc;
         const Json * args = fn.find("arguments");
-        if (args && args->is_str()) {
-            const std::string & s = args->as_str();
-            const size_t k = s.find_first_not_of(" \t\n\v\f\r");
-            if (k != std::string::npos && (s[k] == '{' || s[k] == '"')) fail("Tool call arguments must be a dict, not a JSON string");
-        }
         std::string params;
         const auto param = [&](const std::string & k, const Json & v) {
-            params += "<｜DSML｜ parameter name=\"" + k + "\" string=\"" + (v.is_str() ? "true" : "false") + "\">";
-            if (v.is_str()) params += v.as_str(); else to_json(params, v);
-            params += "</｜DSML｜ parameter>\n";
+            params += "<\xfe｜DSML｜ parameter name=\"" + grounded(k) + "\" string=\"" + (v.is_str() ? "true" : "false") + "\">";
+            params += grounded(v.is_str() ? v.as_str() : to_json(v));
+            params += "</\xfe｜DSML｜ parameter>\n";
         };
         if (!args) fail("a tool call has no arguments");
         if (args->is_obj()) for (const auto & [k, v] : args->obj()) param(k, v);
         else param("arguments", *args);
         if (params.empty()) params = "\n";
         const Json * ns = truthy(get(tc, "namespace")) ? get(tc, "namespace") : get(fn, "namespace");
-        o += "<｜DSML｜ invoke name=\"" + qualified_name(get(fn, "name"), ns) + "\">\n" + params + "</｜DSML｜ invoke>\n";
+        o += "<\xfe｜DSML｜ invoke name=\"" + qualified_name(get(fn, "name"), ns) + "\">\n" + params + "</\xfe｜DSML｜ invoke>\n";
     }
-    o += "</｜DSML｜ calls>";
+    o += "</\xfe｜DSML｜ calls>";
 }
 
 std::string render(const Vars & v, Urls & urls) {
@@ -259,11 +261,6 @@ std::string render(const Vars & v, Urls & urls) {
         if (role == "user" && given) content = given;
         else if (role == "tool" && truthy(given) && !(content && content->is_str())) content = given;
         const bool is_blocks = content && content->is_arr();
-        if (content && content->is_str() && content->as_str().find(IMG) != std::string::npos)
-            fail("Message content contains image special token " + std::string(IMG) + ". Images should be provided as image content blocks.");
-        const Json * rc = get(msg, "reasoning_content");
-        if (!rc) rc = get(msg, "thinking");
-        if (rc && rc->is_str() && rc->as_str().find(IMG) != std::string::npos) fail("reasoning_content contains image special token " + std::string(IMG));
         Message * prev = msgs.empty() ? nullptr : &msgs.back();
         std::vector<Block> blocks;
         const auto add_raw = [&](const Json & a) { for (const Json & b : a.arr()) { blocks.emplace_back(); blocks.back().raw = &b; } };
@@ -316,6 +313,21 @@ std::string render(const Vars & v, Urls & urls) {
         }
     }
 
+    // A harness's own blocks after the first words of a chat go before them: they are the same in every chat, the words are not.
+    // The last one (the time) is not
+    for (Message & m : msgs) {
+        if (m.role == "system") continue;
+        if (m.role != "user") break;
+        const auto own = [](const Block & b) {
+            if (b.type() != "text") return false;
+            const std::string s = b.body(), end = "</system-reminder>"; const size_t z = s.find_last_not_of(" \n");
+            return s.starts_with("<system-reminder>") && z != s.npos && std::string_view(s).substr(0, z + 1).ends_with(end);
+        };
+        const auto a = std::find_if(m.blocks.begin(), m.blocks.end(), own), z = std::find_if_not(a, m.blocks.end(), own);
+        if (z - a > 1) { z[-1].varies = true; std::rotate(m.blocks.begin(), a, z); }
+        break;
+    }
+
     // reasoning is dropped before the last user turn, unless there are tools; with it go messages of unknown roles
     int last_user = last_user_turn(msgs);
     const bool drop = drop_thinking && std::none_of(msgs.begin(), msgs.end(), [](const Message & m) { return truthy(m.tools); });
@@ -329,7 +341,7 @@ std::string render(const Vars & v, Urls & urls) {
     }
 
     // 3. the text
-    std::string o = "<｜begin▁of▁sentence｜>";
+    std::string o = "\xfe<｜begin▁of▁sentence｜>";
     for (size_t i = 0; i < msgs.size(); ++i) {
         const Message & m = msgs[i];
         const bool last = i + 1 == msgs.size();
@@ -340,37 +352,38 @@ std::string render(const Vars & v, Urls & urls) {
         const Json * task = m.field("task");
 
         if (i == 0) {
-            if (thinking || m.role == "system") o += "<｜System｜>";
+            if (thinking || m.role == "system") o += "\xfe<｜System｜>";
             if (thinking) o += "Reasoning Effort: " + std::to_string(budget) + " (range 1-100, the higher the value, the more thorough the reasoning)\n\n";
         }
         if (m.role == "system") {
-            if (i > 0) o += "<｜System｜>";
+            if (i > 0) o += "\xfe<｜System｜>";
             o += text_or_empty(content);
             if (truthy(m.tools)) { o += "\n\n"; render_tools(o, *m.tools); }
             if (truthy(m.response_format)) { o += "\n\n## Response Format:\n\nYou MUST strictly adhere to the following schema to reply:\n"; to_json(o, *m.response_format); }
         }
         else if (m.role == "user") {
-            o += "<｜User｜>";
+            o += "\xfe<｜User｜>";
             for (size_t k = 0; k < m.blocks.size(); ++k) {
                 const Block & b = m.blocks[k];
                 const std::string t = b.type();
                 if (k) o += "\n\n";
-                if (t == "text") { const std::string s = b.body(); no_image(s); o += s; }
+                if (b.varies) o += '\xfe';
+                if (t == "text") o += b.body();
                 else if (is_image(t)) o += image_mark(*b.raw, urls);
                 else if (t == "tool_result") render_result(o, b.result(), urls);
                 else o += "[Unsupported " + t + "]";
             }
         }
-        else if (m.role == "latest_reminder") o += "<｜latest_reminder｜>" + text(content);
+        else if (m.role == "latest_reminder") o += "\xfe<｜latest_reminder｜>" + text(content);
         else if (m.role == "assistant") {
             const bool after_task = i > 0 && msgs[i - 1].field("task");
             if (thinking && !after_task && (!drop || (int) i > last_user)) {
                 const Json * rc = m.field("reasoning_content");
-                o += text_or_empty(rc ? rc : m.field("thinking")) + "</think>";
+                o += grounded(text_or_empty(rc ? rc : m.field("thinking"))) + "\xfe</think>";
             }
-            o += text_or_empty(content);
+            o += grounded(text_or_empty(content));
             if (truthy(m.field("tool_calls"))) render_calls(o, *m.field("tool_calls"));
-            if (!truthy(m.field("wo_eos"))) o += "<｜end▁of▁sentence｜>";
+            if (!truthy(m.field("wo_eos"))) o += "\xfe<｜end▁of▁sentence｜>";
         }
         else fail("Unknown role: " + m.role);
 
@@ -379,11 +392,11 @@ std::string render(const Vars & v, Urls & urls) {
             const std::string t = text(task);
             static const char * const tasks[] = {"action", "query", "authority", "domain", "title", "read_url"};
             if (std::none_of(std::begin(tasks), std::end(tasks), [&](const char * x) { return t == x; })) fail("Invalid task: '" + t + "'");
-            if (t == "action") o += thinking ? "<｜Assistant｜><think>" : "<｜Assistant｜></think>";
-            o += "<｜" + t + "｜>";
+            if (t == "action") o += thinking ? "\xfe<｜Assistant｜>\xfe<think>" : "\xfe<｜Assistant｜>\xfe</think>";
+            o += "\xfe<｜" + t + "｜>";
         }
         else if ((m.role == "user" || (m.role == "system" && i > 0)) && (generate || !last))
-            o += thinking && (!drop || (int) i >= last_user) ? "<｜Assistant｜><think>" : "<｜Assistant｜></think>";
+            o += thinking && (!drop || (int) i >= last_user) ? "\xfe<｜Assistant｜>\xfe<think>" : "\xfe<｜Assistant｜>\xfe</think>";
     }
     return o;
 }
@@ -424,11 +437,12 @@ Json normal_message(const Json & m) {
     if (!m.has("role")) fail("Missing 'role' in message: " + m.dump());
     const std::string & role = want_string(m.at("role"));
     out["role"] = role == "developer" ? "system" : role;
-    std::string content; const Json * parts = nullptr; // with a picture the parts stay apart
+    std::string content; const Json * parts = nullptr; // user arrays keep their parts so reminders can be hoisted and pictures stay apart
     if (const Json * c = get(m, "content")) {
         if (c->is_str()) content = c->as_str();
         else if (std::any_of(c->arr().begin(), c->arr().end(), [](const Json & p) { return text(get(p, "type")) == "image_url"; })) parts = c;
-        else for (const Json & p : c->arr()) { if (!content.empty()) content += '\n'; content += want_string(want(p, "text")); }
+        else if (role == "user" && !c->arr().empty()) { for (const Json & p : c->arr()) want_string(want(p, "text")); parts = c; }
+        else for (const Json & p : c->arr()) { if (&p != &c->arr()[0]) content += "\n\n"; content += want_string(want(p, "text")); }
     }
     out["content"] = parts ? *parts : Json(std::move(content));
     if (const Json * tcs = m.find("tool_calls"); tcs && !tcs->is_null()) {
@@ -451,6 +465,7 @@ Json normal_message(const Json & m) {
     }
     for (const char * k : {"reasoning_content", "tool_call_id"})
         if (const Json * p = m.find(k); p && !p->is_null() && !want_string(*p).empty()) out[k] = *p;
+    if (const Json * p = m.find("reasoning"); p && p->is_str() && !p->as_str().empty() && !out.has("reasoning_content")) out["reasoning_content"] = *p; // some clients' name for it
     if (const Json * p = m.find("name"); p && !p->is_null()) want_string(*p);
     return out;
 }
@@ -517,14 +532,17 @@ ChatPrompt render_chat(const ChatRequest & r) {
         for (Json & tc : m["tool_calls"].arr()) {
             Json & a = tc["function"]["arguments"];
             if (!a.is_str()) continue;
-            try { a = Json::parse(a.as_str()); }
-            catch (const std::exception & e) { fail(std::string("Failed to parse tool call arguments as JSON: ") + e.what()); }
+            Json x = a;
+            try { for (int i = 0; i < 2 && x.is_str(); ++i) x = Json::parse(x.as_str()); } catch (const JsonError &) {}
+            if (x.is_obj()) a = std::move(x); // else: shown as the text it is
         }
     }
 
     const Json on(true);
     const Json * const generate = r.add_generation_prompt || prefill ? &on : nullptr;
-    Vars v{&messages, tools.is_null() ? nullptr : &tools, nullptr, nullptr, nullptr, &enable, nullptr, nullptr, generate};
+    const Json * kind = r.response_format.find("type");
+    const bool json = kind && (*kind == Json("json_object") || *kind == Json("json_schema"));
+    Vars v{&messages, tools.is_null() ? nullptr : &tools, json ? &r.response_format : nullptr, nullptr, nullptr, &enable, nullptr, nullptr, generate};
     Urls urls;
     if (r.kwargs.is_obj() && r.kwargs.size()) {
         render(v, urls); // the old server rendered without the kwargs first; an error there was an error
@@ -535,8 +553,11 @@ ChatPrompt render_chat(const ChatRequest & r) {
     }
     ChatPrompt p;
     const std::string t = render(v, urls);
+    static const char * const marked[] = {"｜DSML｜", "<think>", "</think>", "<｜begin▁of▁sentence｜>", "<｜end▁of▁sentence｜>", "<｜System｜>", "<｜User｜>", "<｜Assistant｜>", "<｜latest_reminder｜>", "<｜action｜>", "<｜query｜>", "<｜authority｜>", "<｜domain｜>", "<｜title｜>", "<｜read_url｜>",
+        "<｜/polygon｜>", "<｜polygon｜>", "<｜/point｜>", "<｜point｜>", "<｜/box｜>", "<｜box｜>", "<｜/ref｜>", "<｜ref｜>"};
     for (size_t from = 0, k; from <= t.size(); from = k + 1) { // the marks become the format's token
-        k = std::min(t.find('\xff', from), t.size()); p.text.append(t, from, k - from);
+        k = std::min(t.find_first_of("\xfe\xff", from), t.size()); p.text.append(t, from, k - from);
+        if (k < t.size() && t[k] == '\xfe') { for (const char * m : marked) if (t.compare(k + 1, strlen(m), m) == 0) p.special.emplace_back(p.text.size(), strlen(m)); if (t.compare(k + 1, 17, "<system-reminder>") == 0) p.fixed = p.text.size(); continue; }
         const size_t e = k < t.size() ? t.find('\xff', k + 1) : t.npos, i = e != t.npos && e - k > 1 && e - k < 8 && t.find_first_not_of("0123456789", k + 1) == e ? std::stoul(t.substr(k + 1, e - k - 1)) : urls.size();
         if (i < urls.size()) { p.images.push_back({p.text.size(), urls[i]}); p.text += IMG; k = e; } else if (k < t.size()) p.text += t[k];
     }
@@ -713,13 +734,16 @@ private:
             }
             case Think: {
                 const size_t e = s.find(THINK_END);
-                size_t n = e != s.npos ? e : last ? s.size() : s.size() - std::max(begun(s, THINK_END), cut_char(s));
+                size_t c = parse_tools_ && e == s.npos ? s.find(CALLS) : s.npos; // calls in the reasoning count if it never ends
+                while (c != s.npos && opens(s.substr(c)) == No) c = s.find(CALLS, c + 1);
+                size_t n = e != s.npos ? e : c != s.npos ? c : last ? s.size() : s.size() - std::max({begun(s, THINK_END), parse_tools_ ? begun(s, CALLS) : 0, cut_char(s)});
+                if (parse_tools_ && e == s.npos && (c != s.npos || !last)) for (int i = 0; i < 2 && n > 0 && s[n - 1] == '\n'; ++i) --n; // the line breaks before a block belong to it
                 const std::string_view t = s.substr(0, n);
                 const bool blank = reasoning_.empty() && std::all_of(t.begin(), t.end(), space);
                 if (blank && e == s.npos && !last) return false; // reasoning of white space only is none
                 if (!blank) think(t);
                 at_ += n;
-                if (e == s.npos) return false;
+                if (e == s.npos) { if (last && c != s.npos) s_ = Text; return s_ == Text; }
                 at_ += THINK_END.size(); s_ = Text;
                 return true;
             }

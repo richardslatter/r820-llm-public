@@ -43,15 +43,23 @@ void Model::alloc(Mat & m, int n, int rows, size_t stride) {
     bytes += stride * (size_t) rows;
 }
 
-void Model::pack_q6(Mat & m, const Tensor & t, int n, int rows, int col0, int row0) {
-    if (t.type != GT_Q6_K || n % 256 || col0 % 256) throw std::runtime_error(t.name + ": not a Q6_K matrix of this shape");
-    alloc(m, n, rows, q6_row(n));
-    const size_t src = (size_t) t.ne[0] / 256 * 210;
+template <class F> void Model::pack_q6(Mat & m, int n, int rows, const F & src) {
+    if (rows % (4 * N_NODE)) throw std::runtime_error("matrix rows do not split into fours");
+    alloc(m, n, rows / 4, q6_group(n)); m.rows = rows; m.per_node = rows / N_NODE;
     pool_.run([&](int th) {
-        const Range r = split(m.per_node, TPN, local_of(th));
+        const Range r = split4(m.per_node, TPN, local_of(th));
         const int nd = node_of(th);
-        for (int i = r.b; i < r.e; ++i) q6_pack_row(t.data + src * (size_t) (row0 + nd * m.per_node + i) + (size_t) col0 / 256 * 210, m.p[nd] + m.stride * (size_t) i, n);
+        for (int i = r.b; i < r.e; i += 4) { const int k = nd * m.per_node + i; const char * four[4] = {src(k), src(k + 1), src(k + 2), src(k + 3)}; q6_pack(four, m.p[nd] + m.stride * (size_t) (i / 4), n); }
     });
+}
+
+void Model::pack_q6(Mat & m, const Tensor & t, int n, int rows) {
+    pack_q6_slice(m, t, n, 0, rows);
+}
+
+void Model::pack_q6_slice(Mat & m, const Tensor & t, int n, int row0, int rows) {
+    if (t.type != GT_Q6_K || n % 256) throw std::runtime_error(t.name + ": not a Q6_K matrix of this shape");
+    pack_q6(m, n, rows, [&](int r) { return t.data + (size_t) t.ne[0] / 256 * 210 * (size_t) (row0 + r); });
 }
 
 void Model::pack_q8(Mat & m, const float * s, int n, int rows) {
@@ -91,14 +99,7 @@ void Model::layer(const Gguf & g, int i, int file_i) {
     sub(g, w.ffn, b + "hc_ffn", b + "ffn_norm.weight");
     { // q_a and attn_kv as one matrix
         const Tensor & qa = g.get(b + "attn_q_a.weight", GT_Q6_K, E, QR), & kv = g.get(b + "attn_kv.weight", dr ? GT_Q8_0 : GT_Q6_K, E, D);
-        alloc(w.qkv_a, E, dr ? QR : QR + D, q6_row(E));
-        pool_.run([&](int t) {
-            const Range r = split(w.qkv_a.per_node, TPN, local_of(t));
-            for (int k = r.b; k < r.e; ++k) {
-                const int row = node_of(t) * w.qkv_a.per_node + k;
-                q6_pack_row((row < QR ? qa.data + (size_t) row * (E / 256 * 210) : kv.data + (size_t) (row - QR) * (E / 256 * 210)), w.qkv_a.p[node_of(t)] + w.qkv_a.stride * (size_t) k, E);
-            }
-        });
+        pack_q6(w.qkv_a, E, dr ? QR : QR + D, [&](int r) { return (r < QR ? qa.data + (size_t) r * (E / 256 * 210) : kv.data + (size_t) (r - QR) * (E / 256 * 210)); });
     }
     if (dr) { // Q8_0: per 32 weights an fp16 scale and 32 int8
         alloc(w.kv8, E, D, q8_row(E));
@@ -182,13 +183,7 @@ Model::Model(const ModelOpts & o, Pool & pool) : opt(o), g_(o.target), pool_(poo
         }
         if (o.cpu_engram) {
             const Tensor & t = g_.get(b + "engram_kv.weight", GT_Q6_K, NG_IN, (S + 1) * E);
-            alloc(w.kv, NG_IN, (S + 1) * E, q6_row(NG_IN));
-            pool_.run([&](int th) {
-                const Range r = split(NC, TPN, local_of(th));
-                const int nd = node_of(th);
-                for (int c = r.b; c < r.e; ++c) for (int j = 0; j <= S; ++j)
-                    q6_pack_row(t.data + (size_t) (j * E + nd * NC + c) * (NG_IN / 256 * 210), w.kv.p[nd] + w.kv.stride * (size_t) ((S + 1) * c + j), NG_IN);
-            });
+            pack_q6(w.kv, NG_IN, (S + 1) * E, [&](int r) { return t.data + (size_t) (r % (S + 1) * E + r / (S + 1)) * (NG_IN / 256 * 210); });
         }
     }
     embd = g_.get("token_embd.weight", GT_BF16, E, N_VOCAB).as<uint16_t>();

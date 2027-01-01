@@ -144,25 +144,32 @@ struct View {
 // DRY sequence breakers: every token whose text overlaps the start of the breaker, with the tokens of the rest of it
 using Tails = std::unordered_map<int32_t, std::vector<std::vector<int32_t>>>;
 
-const Tails & breaker_tails(const Tokenizer & tok, std::string b) {
-    static std::mutex mu; static std::map<std::pair<const Tokenizer *, std::string>, Tails> cache;
+std::shared_ptr<const Tails> breaker_tails_ptr(const Tokenizer & tok, std::string b) {
+    static std::mutex mu;
+    static std::map<std::pair<const Tokenizer *, std::string>, std::shared_ptr<Tails>> cache;
+    static std::vector<std::pair<const Tokenizer *, std::string>> order;
     if (b.size() > 40) b.resize(40);
     std::lock_guard g(mu);
-    const auto [it, fresh] = cache.try_emplace({&tok, b});
-    if (!fresh) return it->second;
+    const auto key = std::make_pair(&tok, b);
+    if (const auto it = cache.find(key); it != cache.end()) return it->second;
+    if (order.size() >= 64) { cache.erase(order.front()); order.erase(order.begin()); }
+    auto tptr = std::make_shared<Tails>();
+    Tails & out = *tptr;
     for (int32_t t = 0; t < tok.size(); ++t) {
         const std::string w = tok.piece(t, true);
-        if (w.find(b) != std::string::npos) { it->second[t].push_back({}); continue; }
+        if (w.find(b) != std::string::npos) { out[t].push_back({}); continue; }
         for (size_t at = w.find(b[0]); at != std::string::npos; at = w.find(b[0], at + 1)) {
             const size_t len = std::min(b.size(), w.size() - at);
             if (w.compare(at, len, b, 0, len) != 0) continue;
             auto tail = tok.encode(std::string_view(b).substr(len), false);
             if (tail.size() > 20) tail.resize(20);
-            auto & v = it->second[t];
+            auto & v = out[t];
             if (std::find(v.begin(), v.end(), tail) == v.end()) v.push_back(std::move(tail));
         }
     }
-    return it->second;
+    order.push_back(key);
+    cache.emplace(key, tptr);
+    return tptr;
 }
 
 enum class Step { Dry, TopK, TfsZ, TypicalP, TopP, MinP, Xtc, TopNSigma, Temperature };
@@ -182,7 +189,7 @@ public:
         const auto nl = tok.encode("\n", false);
         nl_ = nl.size() == 1 ? nl[0] : -1;
         dry_n_ = s.dry_multiplier == 0.0f || s.dry_base < 1.0f ? 0 : s.dry_last_n < 0 ? n_ctx : s.dry_last_n;
-        if (dry_n_ > 0) for (auto & b : s.dry_breakers) if (!b.empty()) breakers_.push_back(&breaker_tails(tok, b));
+        if (dry_n_ > 0) for (auto & b : s.dry_breakers) if (!b.empty()) breakers_.push_back(breaker_tails_ptr(tok, b));
 
         const float d = std::clamp(s.adaptive_decay, 0.0f, 0.99f);
         ada_sum_ = std::min(s.adaptive_target, 1.0f) / (1 - d); ada_n_ = 1 / (1 - d);
@@ -223,7 +230,7 @@ public:
             else out.tok = chain(w, out);
         }
         mu_ = next_mu_; ada_sum_ = next_sum_; ada_n_ = next_n_;
-        if (logprobs) out.logprob = (float) (original(L, out.tok, 0) - m - lse);
+        if (logprobs) { const float p = (float) (original(L, out.tok, 0) - m - lse); out.logprob = std::isfinite(p) ? p : -1e30f; }
         return out;
     }
 
@@ -239,7 +246,7 @@ private:
     std::vector<int32_t> count_, seen_;   // tokens in the penalty window
     std::vector<uint8_t> listed_;
     int32_t nl_ = -1;
-    std::vector<const Tails *> breakers_;
+    std::vector<std::shared_ptr<const Tails>> breakers_;
     std::vector<int> z_;
     std::vector<Cand> c_;
     std::vector<std::pair<int32_t, float>> undo_;
@@ -303,7 +310,7 @@ private:
             case Step::TypicalP: if (s_.typical_p < 1.0f) typical(v); break;
             case Step::TopP: if (s_.top_p < 1.0f) top_p(v); break;
             case Step::MinP: if (s_.min_p > 0.0f) v.keep_from(v.max() + std::log(s_.min_p), keep_); break;
-            case Step::Xtc: if (s_.xtc_prob > 0.0f && s_.xtc_threshold <= 0.5f && v.size() >= 2) xtc(v, key); break;
+            case Step::Xtc: if (s_.xtc_prob > 0.0f && s_.xtc_threshold > 0.0f && s_.xtc_threshold <= 0.5f && v.size() >= 2) xtc(v, key); break;
             case Step::TopNSigma: if (s_.top_n_sigma > 0.0f && v.size() >= 4) sigma(v); break;
             case Step::Temperature: {
                 float t = s_.temp;
@@ -312,7 +319,8 @@ private:
                     const float lo = std::max(0.0f, t - s_.dynatemp_range), hi = std::max(0.0f, t + s_.dynatemp_range), m = v.max();
                     const Sums q = v.sums(m);
                     const double h = (std::log(q.e) - q.el / q.e) / std::log((double) v.size()); // entropy, 1 = flat
-                    t = std::max(lo + (hi - lo) * (float) std::pow(std::max(0.0, h), (double) s_.dynatemp_exp), 1e-6f);
+                    const double ex = std::max(0.0, (double) s_.dynatemp_exp);
+                    t = std::max(lo + (hi - lo) * (float) std::pow(std::max(0.0, h), ex), 1e-6f);
                 }
                 if (v.dense) v.inv *= 1.0f / t; else for (auto & x : v.c) x.l /= t;
             }
@@ -424,7 +432,7 @@ private:
     }
 
     void dry(View & v) {
-        const int w = (int) std::min(hist_.size(), (size_t) dry_n_), allowed = s_.dry_allowed_length;
+        const int w = (int) std::min(hist_.size(), (size_t) dry_n_), allowed = std::max(0, s_.dry_allowed_length);
         if (w <= allowed) return;
         const int32_t * end = hist_.data() + hist_.size() - 1;
         const auto back = [end](int i) { return end[-i]; };
@@ -432,7 +440,7 @@ private:
         int limit = w;
         for (int i = 0; i < w && limit == w; ++i) {
             int longest = -1;
-            for (auto * b : breakers_) {
+            for (const auto & b : breakers_) {
                 const auto it = b->find(back(i));
                 if (it == b->end()) continue;
                 for (auto & tail : it->second) {
@@ -458,7 +466,7 @@ private:
         }
         const int max_exp = s_.dry_base > 1.000001f ? (int) (88.7228391f / std::log(s_.dry_base)) : 0;
         const auto penalty = [&](int32_t id, int len) {
-            for (auto * b : breakers_) if (const auto it = b->find(id); it != b->end())
+            for (const auto & b : breakers_) if (const auto it = b->find(id); it != b->end())
                 for (auto & tail : it->second) if (tail.empty()) return 0.0f;
             const int e = len - allowed;
             return s_.dry_multiplier * (float) std::pow((double) s_.dry_base, max_exp > 0 ? std::min(e, max_exp) : e);

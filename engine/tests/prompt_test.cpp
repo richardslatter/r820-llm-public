@@ -14,6 +14,9 @@
 //   again TOKENS N BEFORE      one of `uneven`, every split twice: is a difference the split's or the run's?
 //   cuts TOKENS N              how reads of every length up to N are split into waves
 //   diff TOKENS N FILE REF      two saved states: how far apart decode steps on the card and on the CPU are
+//   rewind TOKENS P,G,M        a chat turn: P tokens read, G decoded, those dropped, M others read, 8 decoded; against the same without G
+//   far TOKENS N [D]           after N tokens (over 16384): decode steps with the card's index search against the CPU's, and the mean
+//                              nll of the next D (256) tokens
 //   kernels TOKENS N           the card's kernels on real weights and rows, after N tokens, against double precision
 #include "../src/prompt.h"
 #include "../src/tokenizer.h"
@@ -183,7 +186,7 @@ int main(int argc, char ** argv) {
             Diff d, q6; static const float val[16] = {0, 1, 2, 3, 4, 6, 8, 12, 0, -1, -2, -3, -4, -6, -8, -12}; const Tensor & qt = f.get("blk.8.attn_q_b.weight");
             for (int t = 0; t < m; t += std::max(1, m / 7)) for (int r = 0; r < rows; r += 37) {
                 double v = 0, u = 0; alignas(32) float row[QR + 256];
-                if (kind == 0) { std::vector<char> pr(q6_row(QR) + 64); (void) pr; const uint8_t * b = (const uint8_t *) qt.data + (size_t) r * (QR / 256 * 210); for (int z = 0; z < QR / 256; ++z, b += 210) { uint16_t hh; memcpy(&hh, b + 208, 2); for (int i = 0; i < 256; ++i) { const int hf = i >> 7, kk = i & 127, cc = kk >> 5, zz = kk & 31, lo = cc < 2 ? b[64 * hf + 32 * cc + zz] & 15 : b[64 * hf + 32 * (cc - 2) + zz] >> 4; row[z * 256 + i] = f16_to_f32(hh) * (float) ((int8_t) b[192 + i / 16]) * (float) ((lo | ((b[128 + 32 * hf + zz] >> (2 * cc)) & 3) << 4) - 32); } } }
+                if (kind == 0) { const uint8_t * b = (const uint8_t *) qt.data + (size_t) r * (QR / 256 * 210); for (int z = 0; z < QR / 256; ++z, b += 210) { uint16_t hh; memcpy(&hh, b + 208, 2); for (int i = 0; i < 256; ++i) { const int hf = i >> 7, kk = i & 127, cc = kk >> 5, zz = kk & 31, lo = cc < 2 ? b[64 * hf + 32 * cc + zz] & 15 : b[64 * hf + 32 * (cc - 2) + zz] >> 4; row[z * 256 + i] = f16_to_f32(hh) * (float) ((int8_t) b[192 + i / 16]) * (float) ((lo | ((b[128 + 32 * hf + zz] >> (2 * cc)) & 3) << 4) - 32); } } }
                 for (int i = 0; i < k; ++i) {
                     const double y = d4(&x[(size_t) t * (size_t) k / 128 * D4], i); double ww;
                     if (kind == 0) { ww = d4((const int *) (wt.data() + d4_row(k) * (size_t) r), i); u += row[i] * y; }
@@ -280,6 +283,33 @@ int main(int argc, char ** argv) {
         Snap mid; e.restore(z); int bad = 0; p.read(tk.data(), n, [&](int done) { bad += e.n() != done; if (done < n && !mid.n) mid = e.snapshot(); return true; });
         printf("snapshot inside a read at %d (the engine's length was %s): going on from it\n", mid.n, bad ? "WRONG" : "right"); e.restore(mid);
         p.read(&tk[(size_t) mid.n], n - mid.n, nullptr); compare(take(e, p.logits(), ft.data(), p.features(ft.data(), 256)), whole); return 0;
+    }
+    if (mode == "rewind") {
+        int P, G, M; if (sscanf(argv[4], "%d,%d,%d", &P, &G, &M) != 3 || P + G + M + 8 > (int) tk.size()) return 2;
+        const int32_t * more = &tk[(size_t) (P + G)]; std::vector<float> a((size_t) 8 * N_VOCAB);
+        for (int with = 1; with >= 0; --with) {
+            Snap z; e.restore(z); p.read(tk.data(), with ? P : P - 1, nullptr);
+            if (with) { for (int i = 0; i < G; i += 8) e.decode(&tk[(size_t) (P + i)], std::min(8, G - i)); if (!e.truncate(P - 1)) { printf("cannot go back\n"); return 1; } }
+            p.read(more, M, nullptr); e.decode(more + M, 8);
+            if (with) { memcpy(a.data(), e.logits(0), a.size() * 4); continue; }
+            double k = 0, w = 0; int same = 0; for (int i = 0; i < 8; ++i) { const float * x = &a[(size_t) i * N_VOCAB]; const double d = kld(e.logits(i), x); k += d / 8; w = std::max(w, d); same += top(e.logits(i)) == top(x); }
+            printf("rewind %d,%d,%d: KLD mean %.5f, worst %.5f, same first token %d of 8\n", P, G, M, k, w, same);
+        }
+        return 0;
+    }
+    if (mode == "far") {
+        const int D = argc > 5 ? atoi(argv[5]) : 256; if (n + D + 9 > (int) tk.size()) return 2;
+        Snap z; e.restore(z); p.read(tk.data(), n, nullptr); const Snap at = e.snapshot(); const int keys = e.card()->plan.key_tokens;
+        std::vector<float> a((size_t) 8 * N_VOCAB); double x = nll(p.logits(), tk[(size_t) n]);
+        for (int cpu = 1; cpu >= 0; --cpu) {
+            e.restore(at); e.card()->plan.key_tokens = cpu ? 0 : keys; e.decode(&tk[(size_t) n], 8);
+            if (cpu) { memcpy(a.data(), e.logits(0), a.size() * 4); continue; }
+            double k = 0; int same = 0; for (int i = 0; i < 8; ++i) { k += kld(&a[(size_t) i * N_VOCAB], e.logits(i)) / 8; same += top(e.logits(i)) == top(&a[(size_t) i * N_VOCAB]); }
+            printf("far %d: the card's search against the CPU's: KLD %.5f, same first token %d of 8\n", n, k, same);
+        }
+        for (int i = 0; i < D; i += 8) { if (i) e.decode(&tk[(size_t) (n + i)], 8); for (int q = 0; q < 8; ++q) x += nll(e.logits(q), tk[(size_t) (n + i + q + 1)]); }
+        printf("far %d: nll of the next %d: %.4f\n", n, D + 1, x / (D + 1));
+        return 0;
     }
     if (mode == "speed") {
         std::stringstream ss(argv[4]); std::string s; const int at = argc > 5 ? atoi(argv[5]) : 0;

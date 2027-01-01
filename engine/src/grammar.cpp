@@ -560,6 +560,7 @@ private:
                 const int up = n.next < 0 ? par : frame(~n.next, par);
                 const uint64_t key = (uint64_t) (uint32_t) n.x << 32 | (uint32_t) up;
                 if (std::find(seen.begin(), seen.end(), key) != seen.end()) break;
+                if (seen.size() > 50000) throw std::runtime_error("grammar too complex"); // the search above is linear: an ambiguous grammar would take hours
                 seen.push_back(key);
                 const auto & alts = net->starts[(size_t) n.x];
                 for (size_t i = alts.size(); i-- > 1;) work.emplace_back(alts[i], up);
@@ -735,7 +736,8 @@ public:
             const int k = std::min(64, size - w * 64);
             if (bits == ~0ull) continue;
             if (bits == 0) { std::fill(l, l + k, no); continue; }
-            for (int i = 0; i < k; ++i) if (!(bits >> i & 1)) l[i] = no;
+            uint64_t off = ~bits & (k == 64 ? ~0ull : ((1ull << k) - 1));
+            for (; off; off &= off - 1) l[__builtin_ctzll(off)] = no;
         }
         for (int i = size; i < n; ++i) logits[i] = no;
     }
@@ -872,7 +874,7 @@ private:
     }
     std::string quantified() {
         const std::string a = atom();
-        if (!more() || a.empty()) return a;
+        if (!more()) return a;
         std::string q;
         const char c = p_[i_];
         if (c == '*' || c == '+' || c == '?') { q = c; ++i_; }
@@ -880,11 +882,15 @@ private:
             const size_t e = p_.find('}', i_);
             const std::string in = e == p_.npos ? "" : p_.substr(i_ + 1, e - i_ - 1);
             if (in.empty() || in.find_first_not_of("0123456789,") != in.npos || in[0] == ',' || std::count(in.begin(), in.end(), ',') > 1) fail("pattern: bad repetition");
+            const size_t comma = in.find(',');
+            const auto num = [&](std::string_view s) { uint64_t v = 0; for (char ch : s) { v = v * 10 + (uint64_t) (ch - '0'); if (v > 2000) fail("pattern: too many repetitions"); } return v; };
+            if (comma == in.npos) (void) num(in);
+            else { const uint64_t lo = num(std::string_view(in).substr(0, comma)); if (comma + 1 < in.size() && num(std::string_view(in).substr(comma + 1)) < lo) fail("pattern: bad repetition"); }
             q = "{" + in + "}"; i_ = e + 1;
         }
         else return a;
         if (more() && (p_[i_] == '?' || p_[i_] == '+')) ++i_; // lazy or possessive: the same texts
-        return a + q;
+        return a.empty() ? a : a + q;
     }
     std::string atom() {
         const char c = p_[i_];
@@ -992,9 +998,9 @@ public:
             {"ws", {R"(| " " | "\n"{1,2} [ \t]{0,20})", {}}},
             {"boolean", {R"(("true" | "false") ws)", {"ws"}}},
             {"null", {R"("null" ws)", {"ws"}}},
-            {"int-part", {R"([0] | [1-9] [0-9]{0,15})", {}}},
+            {"int-part", {R"([0] | [1-9] [0-9]{0,19})", {}}},
             {"integer", {R"("-"? int-part ws)", {"int-part", "ws"}}},
-            {"number", {R"("-"? int-part ("." [0-9]{1,16})? ([eE] [-+]? int-part)? ws)", {"int-part", "ws"}}},
+            {"number", {R"("-"? int-part ("." [0-9]{1,20})? ([eE] [-+]? [0-9]{1,3})? ws)", {"int-part", "ws"}}},
             {"char", {R"([^"\\\x7F\x00-\x1F] | "\\" (["\\bfnrt] | "u" [0-9a-fA-F]{4}))", {}}},
             {"string", {R"("\"" char* "\"" ws)", {"char", "ws"}}},
             {"value", {R"(object | array | string | number | boolean | null)", {"object", "array", "string", "number", "boolean", "null"}}},
@@ -1020,6 +1026,7 @@ private:
     const Json * root_ = nullptr;
     std::set<std::string> have_;
     std::map<std::pair<const Json *, std::string>, std::string> refs_;
+    std::map<std::string, std::string> made_;
     int n_ = 0, depth_ = 0;
 
     static std::string bounds(int64_t lo, int64_t hi) { lo = std::clamp<int64_t>(lo, 0, MOST); return "{" + std::to_string(lo) + "," + (hi > MOST ? "" : std::to_string(std::max(lo, hi))) + "}"; }
@@ -1040,7 +1047,9 @@ private:
             if (k == "properties" && v.is_obj() && have->is_obj()) { for (const auto & [n, s] : v.obj()) (*have)[n] = have->has(n) ? merged(have->at(n), s) : s; }
             else if (k == "required" && v.is_arr() && have->is_arr()) { for (const Json & x : v.arr()) if (std::find(have->arr().begin(), have->arr().end(), x) == have->arr().end()) have->push(x); }
             else if (k == "enum" && v.is_arr() && have->is_arr()) { Json e = Json::array(); for (const Json & x : have->arr()) if (std::find(v.arr().begin(), v.arr().end(), x) != v.arr().end()) e.push(x); *have = e; }
-            else if (k == "allOf" && v.is_arr() && have->is_arr()) { for (const Json & x : v.arr()) have->push(x); }
+            else if (k == "allOf" && v.is_arr() && have->is_arr()) { for (const Json & x : v.arr()) if (std::find(have->arr().begin(), have->arr().end(), x) == have->arr().end()) have->push(x); }
+            else if ((k == "minimum" || k == "minLength" || k == "minItems") && v.is_num() && have->is_num()) { if (v.as_num() > have->as_num()) *have = v; }
+            else if ((k == "maximum" || k == "maxLength" || k == "maxItems") && v.is_num() && have->is_num()) { if (v.as_num() < have->as_num()) *have = v; }
             else if (k == "type" || k == "additionalProperties" || k == "minimum" || k == "maximum" || k == "minLength" || k == "maxLength" || k == "minItems" || k == "maxItems" || k == "items") *have = v;
         }
         return o;
@@ -1051,6 +1060,18 @@ private:
         return *t;
     }
     std::string any_of(const std::vector<std::string> & v) { std::string o; for (auto & x : v) o += (o.empty() ? "" : " | ") + x; return o; }
+
+    // a schema made here: one that comes back inside itself is the same rule again
+    std::string visit_made(const Json & s) {
+        const std::string key = s.dump();
+        if (const auto it = made_.find(key); it != made_.end()) return it->second;
+        if (made_.size() > 2000) fail("JSON schema conversion failed:\ntoo many combinations");
+        const std::string n = "made" + std::to_string(n_++); made_[key] = n;
+        const std::string v = visit(s);
+        if (v == n) fail("JSON schema conversion failed:\na schema that is only itself");
+        text += n + " ::= " + v + "\n";
+        return n;
+    }
 
     std::string visit(const Json & s) {
         struct D { int & d; ~D() { --d; } } d{++depth_};
@@ -1075,7 +1096,7 @@ private:
                 if (!alt || !alt->is_arr()) { o = merged(o, p); continue; }
                 for (Json x : alt->arr()) { if (x.is_obj() && x.has("$ref")) x = target(x.at("$ref")); if (x.is_obj()) x.erase("required"); o = merged(o, x); }
             }
-            return visit(o);
+            return visit_made(o);
         }
         for (const char * k : {"oneOf", "anyOf"}) {
             const Json * alts = s.find(k);
@@ -1083,7 +1104,7 @@ private:
             Json base = s; base.erase(k);
             for (const char * note : {"description", "title", "default", "examples", "$schema", "$defs", "definitions"}) base.erase(note);
             std::vector<std::string> v;
-            for (const Json & a : alts->arr()) v.push_back(visit(base.size() && a.is_obj() ? merged(base, a) : a));
+            for (const Json & a : alts->arr()) v.push_back(base.size() && a.is_obj() ? visit_made(merged(base, a)) : visit(a));
             if (v.empty()) fail("JSON schema conversion failed:\nempty " + std::string(k));
             return add(any_of(v));
         }
@@ -1103,6 +1124,7 @@ private:
         const std::string t = type && type->is_str() ? type->as_str() : "";
         const auto is = [&](const char * x) { return t.empty() || t == x; };
         const Json * extra = s.find("additionalProperties"), * props = s.find("properties");
+        static const Json any(true); if (s.has("patternProperties")) extra = &any; // these names are not checked, but they have to be possible
         if (is("object") && ((props && props->is_obj()) || (extra && !(extra->is_bool() && extra->as_bool())))) return object(s, props, extra);
         if (is("array") && (s.has("items") || s.has("prefixItems"))) return array(s);
         if (is("string")) {
@@ -1123,15 +1145,21 @@ private:
     }
 
     std::string integer(const Json & s) {
-        constexpr int64_t BIG = 9999999999999999; // 16 digits where there is no bound
+        constexpr int64_t BIG = INT64_MAX;
         int64_t lo = -BIG, hi = BIG;
         const auto num = [&](const char * k) { const Json * p = s.find(k); return p && p->is_num() ? p : nullptr; };
         const auto down = [](double v) { return (int64_t) std::clamp(std::floor(v), -9e18, 9e18); };
         const auto up = [](double v) { return (int64_t) std::clamp(std::ceil(v), -9e18, 9e18); };
-        if (auto * p = num("minimum")) lo = p->is_int() ? p->as_int() : up(p->as_num());
-        else if (auto * q = num("exclusiveMinimum")) lo = q->is_int() ? std::min(q->as_int(), INT64_MAX - 1) + 1 : down(q->as_num()) + 1;
-        if (auto * p = num("maximum")) hi = p->is_int() ? p->as_int() : down(p->as_num());
-        else if (auto * q = num("exclusiveMaximum")) hi = q->is_int() ? std::max(q->as_int(), INT64_MIN + 1) - 1 : up(q->as_num()) - 1;
+        if (auto * p = num("minimum")) lo = std::max(lo, p->is_int() ? p->as_int() : up(p->as_num()));
+        if (auto * q = num("exclusiveMinimum")) {
+            if (q->is_int() && q->as_int() == INT64_MAX) fail("JSON schema conversion failed:\nno integer between the bounds: " + s.dump());
+            lo = std::max(lo, q->is_int() ? q->as_int() + 1 : down(q->as_num()) + 1);
+        }
+        if (auto * p = num("maximum")) hi = std::min(hi, p->is_int() ? p->as_int() : down(p->as_num()));
+        if (auto * q = num("exclusiveMaximum")) {
+            if (q->is_int() && q->as_int() == INT64_MIN) fail("JSON schema conversion failed:\nno integer between the bounds: " + s.dump());
+            hi = std::min(hi, q->is_int() ? q->as_int() - 1 : up(q->as_num()) - 1);
+        }
         if (lo > hi && hi == BIG) hi = INT64_MAX;
         if (lo > hi && lo == -BIG) lo = INT64_MIN + 1;
         if (lo > hi) fail("JSON schema conversion failed:\nno integer between the bounds: " + s.dump());
@@ -1242,6 +1270,17 @@ std::string text_until(SchemaWriter & w, const std::string & end) {
     return s0;
 }
 
+// the values of a schema that lists its strings, as alternatives; empty: any string goes
+std::string strings_only(const Json & s0, const Json & root) {
+    const Json * s = &s0;
+    for (int i = 0; i < 32 && s && s->is_obj() && s->has("$ref"); ++i) s = s->at("$ref").is_str() ? schema_ref(root, s->at("$ref").as_str()) : nullptr;
+    if (!s || !s->is_obj()) return "";
+    if (const Json * c = s->find("const")) return c->is_str() ? literal(c->as_str()) : "";
+    const Json * e = s->find("enum"); if (!e || !e->is_arr()) return "";
+    std::string o; for (const Json & x : e->arr()) if (x.is_str()) o += (o.empty() ? "" : " | ") + literal(x.as_str());
+    return o;
+}
+
 constexpr const char * CALLS = "<｜DSML｜ calls>\n";
 
 // a <calls> block for these tools. only: the one tool to call
@@ -1265,12 +1304,12 @@ std::string calls_rule(SchemaWriter & w, const Json & tools, bool parallel, cons
             const Json * type = v.find("type");
             const bool str = schema_takes_string(v, schema), only_str = str && type && type->is_str();
             std::string o;
-            if (str) o = open(k, true) + " " + text;
+            if (str) { const std::string only = strings_only(v, schema); o = open(k, true) + " " + (only.empty() ? text : "(" + only + ") " + literal("</｜DSML｜ parameter>")); }
             if (!only_str) o += (o.empty() ? "" : " | ") + open(k, false) + json(w.value(v, schema));
             const std::string r = w.add(o);
             if (req && req->is_arr() && std::find(req->arr().begin(), req->arr().end(), Json(k)) != req->arr().end()) need += " " + r + " ws"; else may.push_back(r);
         }
-        if (extra && extra->is_bool() && extra->as_bool()) // free arguments: any other name
+        if (extra ? !extra->is_bool() || extra->as_bool() : !props && schema.size()) // free arguments: any other name
             may.push_back(w.add(literal("<｜DSML｜ parameter name=\"") + " [^\"<>\\x00-\\x1F]{1,200} " + "(" + literal("\" string=\"true\">") + " " + text + " | " + literal("\" string=\"false\">") + json(w.any_value()) + ")"));
         std::string o = literal("<｜DSML｜ invoke name=\"" + name + "\">\n") + " ws" + need;
         if (!may.empty()) { o += " ((" + may[0]; for (size_t i = 1; i < may.size(); ++i) o += " | " + may[i]; o += ") ws)*"; }
@@ -1307,6 +1346,7 @@ const Json * schema_ref(const Json & root, std::string_view ref) {
 
 bool schema_takes_string(const Json & schema, const Json & root) {
     const auto check = [&](auto && self, const Json & s, int depth) -> bool {
+        if (s.is_bool()) return s.as_bool();
         if (!s.is_obj() || depth > 50) return false;
         if (const Json * r = s.find("$ref")) { const Json * t = r->is_str() ? schema_ref(root, r->as_str()) : nullptr; return t && self(self, *t, depth + 1); }
         const Json string("string");
@@ -1316,6 +1356,7 @@ bool schema_takes_string(const Json & schema, const Json & root) {
         if (const Json * c = s.find("const"); c && c->is_str()) return true;
         if (const Json * e = s.find("enum"); e && e->is_arr() && std::any_of(e->arr().begin(), e->arr().end(), [](const Json & x) { return x.is_str(); })) return true;
         if (s.has("pattern") || s.has("minLength") || s.has("maxLength")) return true;
+        if (std::none_of(s.obj().begin(), s.obj().end(), [](const auto & m) { for (const char * k : {"type", "$ref", "oneOf", "anyOf", "allOf", "const", "enum", "properties", "items", "prefixItems", "additionalProperties"}) if (m.first == k) return true; return false; })) return true; // says nothing about the type
         if (const Json * f = s.find("format"); f && f->is_str())
             for (const char * k : {"date", "time", "date-time", "uri", "email", "hostname", "ipv4", "ipv6", "uuid"}) if (f->as_str() == k || (f->as_str().compare(0, 4, "uuid") == 0)) return true;
         return false;

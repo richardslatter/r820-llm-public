@@ -8,5 +8,5 @@ P=${PREFIX_CACHE_DIR:-$HOME/.cache/r820d/$(basename "$M")}
 mkdir -p "$P"
 V=${VISION-/mnt/models/vision/mmproj-BF16.gguf}; [ -f "$V" ] || V= # without it the server runs, and refuses images
 exec "$D/build/r820d" --model "$M/DeepSeek-V4.1-Flash-1214-UD-Q8_K_XL-00001-of-00009.gguf" \
-  --draft "${DRAFT-/mnt/models/dspark/dspark-1214-ik-q6k.gguf}" --vision "$V" --prior "$D/../tools/moe_prior_wiki_train.txt" \
+  --draft "${DRAFT-/mnt/models/dspark/dspark-1214-ik-q6k.gguf}" --vision "$V" \
   --prefix-dir "$P" --ctx "${CTX:-1048576}" --port "${PORT:-8080}" "$@"

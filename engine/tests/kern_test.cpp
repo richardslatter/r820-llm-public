@@ -24,19 +24,20 @@ int main() {
             if (std::sqrt(qe / xx) > 0.02) { printf("quantise error %g\n", std::sqrt(qe / xx)); ++bad; }
             ad.push_back(d); free(x);
         }
-        const int nr = 7; std::vector<std::vector<float>> o(B, std::vector<float>(nr)); float * op[8]; for (int b = 0; b < B; ++b) op[b] = o[b].data();
+        const int nr = 8; std::vector<std::vector<float>> o(B, std::vector<float>(nr)); float * op[8]; for (int b = 0; b < B; ++b) op[b] = o[b].data();
         std::vector<std::vector<double>> w(nr, std::vector<double>(n));
         const auto err = [&] { double m = 0; for (int b = 0; b < B; ++b) for (int r = 0; r < nr; ++r) { double s = 0, t = 0; for (int i = 0; i < n; ++i) { s += w[r][i] * ad[b][i]; t += std::fabs(w[r][i] * ad[b][i]); } m = std::max(m, std::fabs(s - o[b][r]) / t); } return m; };
         { // Q6
-            std::vector<char> src((size_t) n / 256 * 210); char * m = al<char>(q6_row(n) * nr);
+            std::vector<char> src((size_t) n / 256 * 210); char * m = al<char>(q6_group(n) * nr / 4); std::vector<std::vector<char>> rows;
             for (int r = 0; r < nr; ++r) {
                 for (char & c : src) c = (char) rng();
                 for (int b = 0; b < n / 256; ++b) { uint16_t h = (uint16_t) (0x1000 + rng() % 0x800); memcpy(&src[210 * b + 208], &h, 2);
                     for (int i = 0; i < 256; ++i) { const uint8_t * ql = (uint8_t *) &src[210 * b], * qh = ql + 128; const int8_t * sc = (int8_t *) ql + 192; const int j = i / 128, k = i % 128, c = k / 32, z = k % 32;
                         const int lo = c < 2 ? ql[64 * j + 32 * c + z] & 15 : ql[64 * j + 32 * (c - 2) + z] >> 4, hi = qh[32 * j + z] >> (2 * c) & 3; w[r][256 * b + i] = (double) f16_to_f32(h) * sc[i / 16] * ((lo | hi << 4) - 32); } }
-                q6_pack_row(src.data(), m + q6_row(n) * r, n);
+                rows.push_back(src);
             }
-            q6_mul(B, m, q6_row(n), nr, n, a.data(), op); const double x = err(); if (B == 1 || B == 8 || x > 1e-6) { char t[64]; snprintf(t, 64, "q6 n=%d B=%d", n, B); check(t, x, 1e-6); } free(m);
+            for (int r = 0; r < nr; r += 4) { const char * four[4] = {rows[r].data(), rows[r + 1].data(), rows[r + 2].data(), rows[r + 3].data()}; q6_pack(four, m + q6_group(n) * r / 4, n); }
+            q6_mul(B, m, 0, nr, n, a.data(), op); const double x = err(); if (B == 1 || B == 8 || x > 1e-6) { char t[64]; snprintf(t, 64, "q6 n=%d B=%d", n, B); check(t, x, 1e-6); } free(m);
         }
         { // Q8
             char * m = al<char>(q8_row(n) * nr); std::vector<float> f(n);
@@ -57,9 +58,12 @@ int main() {
         float * k = al<float>(4 * 512), * q = al<float>(512), * y = al<float>(512); int16_t i16[512]; float x[512]; double ee = 0, xx = 0;
         for (int r = 0; r < 4; ++r) { for (float & v : x) v = rnd(); const float d = to_i16(x, i16, 512); k_to_f32(i16, d, k + 512 * r, 512); for (int i = 0; i < 512; ++i) { ee += std::pow(k[512 * r + i] - x[i], 2); xx += x[i] * x[i]; } }
         check("int16 row, relative rms", std::sqrt(ee / xx), 5e-5);
-        for (int i = 0; i < 512; ++i) q[i] = rnd(); float s[4]; dot4(k, q, 512, s); double m = 0; for (int r = 0; r < 4; ++r) { double t = 0; for (int i = 0; i < 512; ++i) t += (double) k[512 * r + i] * q[i]; m = std::max(m, std::fabs(t - s[r])); m = std::max(m, (double) std::fabs(dot1(k + 512 * r, q, 512) - t)); } check("dot4/dot1", m, 3e-5);
-        const float w[4] = {.1f, .2f, .3f, .4f}; memset(y, 0, 2048); mad4(k, w, 512, y); mad1(k, .5f, 512, y); m = 0; float y8[512] __attribute__((aligned(32))) = {}; float * k8 = al<float>(8 * 512); memcpy(k8, k, 8192); memcpy(k8 + 4 * 512, k, 8192); const float w8[8] = {.1f, .2f, .3f, .4f, .5f, .6f, .7f, .8f}; mad8(k8, w8, 512, y8); for (int i = 0; i < 512; ++i) { double t = 0; for (int r = 0; r < 8; ++r) t += (double) w8[r] * k8[512 * r + i]; m = std::max(m, std::fabs(t - y8[i])); } check("mad8", m, 2e-6); m = 0;
+        for (int i = 0; i < 512; ++i) q[i] = rnd(); float s[4]; dot4(k, q, 512, s); double m = 0; for (int r = 0; r < 4; ++r) { double t = 0; for (int i = 0; i < 512; ++i) t += (double) k[512 * r + i] * q[i]; m = std::max(m, std::fabs(t - s[r])); } check("dot4", m, 3e-5);
+        float * k8 = al<float>(8 * 512); memcpy(k8, k, 8192); memcpy(k8 + 4 * 512, k, 8192); float s8[8]; dot8(k8, q, 512, s8); m = 0; for (int r = 0; r < 8; ++r) { double t = 0; for (int i = 0; i < 512; ++i) t += (double) k8[512 * r + i] * q[i]; m = std::max(m, std::fabs(t - s8[r])); } check("dot8", m, 3e-5);
+        const float w[4] = {.1f, .2f, .3f, .4f}; memset(y, 0, 2048); mad4(k, w, 512, y); mad1(k, .5f, 512, y); m = 0; float y8[512] __attribute__((aligned(32))) = {}; const float w8[8] = {.1f, .2f, .3f, .4f, .5f, .6f, .7f, .8f}; mad8(k8, w8, 512, y8); for (int i = 0; i < 512; ++i) { double t = 0; for (int r = 0; r < 8; ++r) t += (double) w8[r] * k8[512 * r + i]; m = std::max(m, std::fabs(t - y8[i])); } check("mad8", m, 2e-6); m = 0;
         for (int i = 0; i < 512; ++i) { double t = .5 * k[i]; for (int r = 0; r < 4; ++r) t += (double) w[r] * k[512 * r + i]; m = std::max(m, std::fabs(t - y[i])); } check("mad4/mad1", m, 1e-6);
+        float * q2 = al<float>(512); for (int i = 0; i < 512; ++i) q2[i] = rnd(); float sa[4], sb[4]; dot4_2h(k, q, q2, 512, sa, sb); m = 0; for (int r = 0; r < 4; ++r) { double ta = 0, tb = 0; for (int i = 0; i < 512; ++i) { ta += (double) k[512 * r + i] * q[i]; tb += (double) k[512 * r + i] * q2[i]; } m = std::max(m, std::max(std::fabs(ta - sa[r]), std::fabs(tb - sb[r]))); } check("dot4_2h", m, 3e-5);
+        float * ya = al<float>(512), * yb = al<float>(512); memset(ya, 0, 2048); memset(yb, 0, 2048); const float wb[4] = {.5f, .6f, .7f, .8f}; mad4_2h(k, w, wb, 512, ya, yb); m = 0; for (int i = 0; i < 512; ++i) { double ta = 0, tb = 0; for (int r = 0; r < 4; ++r) { ta += (double) w[r] * k[512 * r + i]; tb += (double) wb[r] * k[512 * r + i]; } m = std::max(m, std::max(std::fabs(ta - ya[i]), std::fabs(tb - yb[i]))); } check("mad4_2h", m, 2e-6);
     }
     printf(bad ? "%d BAD\n" : "all ok\n", bad); return bad != 0;
 }

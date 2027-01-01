@@ -38,23 +38,38 @@ Vision::Vision(const std::string & gguf, Pool & pool) {
     });
     const Tensor & p = g.get("v.patch_embd.weight"); constexpr int IN = 3 * V_PATCH * V_PATCH;
     if (p.type != GT_F32 || p.ne[0] * p.ne[1] * p.ne[2] != IN || p.ne[3] != V_W) throw std::runtime_error("v.patch_embd.weight: unexpected shape");
-    patch_.resize((size_t) IN * V_W); for (int o = 0; o < V_W; ++o) for (int i = 0; i < IN; ++i) patch_[(size_t) i * V_W + (size_t) o] = p.as<float>()[(size_t) o * IN + (size_t) i];
+    patch_bytes_ = (size_t) IN * V_W * 4;
+    patch_ = (float *) node_alloc(patch_bytes_, -1);
+    for (int o = 0; o < V_W; ++o) for (int i = 0; i < IN; ++i) patch_[(size_t) i * V_W + (size_t) o] = p.as<float>()[(size_t) o * IN + (size_t) i];
     const auto floats = [&](const char * n, int k) { const float * s = g.get(n, GT_F32, k, 1).as<float>(); return std::vector<float>(s, s + k); };
     const auto halves = [&](const char * n) { std::vector<uint16_t> o; for (float x : floats(n, E)) o.push_back(to_bf16(x)); return o; };
     bias_ = floats("v.patch_embd.bias", V_W); start_ = halves("v.token_embd.img_start"); line_ = halves("v.image_newline"); end_ = halves("v.token_embd.img_end");
 }
 
+Vision::~Vision() { gpu_pin_free(w_); node_free(patch_, patch_bytes_); }
+
 void Vision::first_row(const Picture & p, int t, float * out) const {
+    static const struct Lut {
+        float v[256];
+        Lut() {
+            for (int i = 0; i < 256; ++i) {
+                const uint32_t u = (uint32_t) to_bf16(((float) i / 255.0f - 0.5f) / 0.5f) << 16;
+                memcpy(&v[i], &u, 4);
+            }
+        }
+    } lut;
     memcpy(out, bias_.data(), V_W * 4);
     const uint8_t * px = p.rgb.data() + ((size_t) (t / p.vw * V_PATCH) * (size_t) p.vw + (size_t) (t % p.vw)) * V_PATCH * 3;
     for (int c = 0; c < 3; ++c) for (int y = 0; y < V_PATCH; ++y) for (int x = 0; x < V_PATCH; ++x) {
-        const uint32_t v = (uint32_t) to_bf16(((float) px[((size_t) y * (size_t) p.vw * V_PATCH + (size_t) x) * 3 + (size_t) c] / 255.0f - 0.5f) / 0.5f) << 16; float a; memcpy(&a, &v, 4);
-        mad1(&patch_[(size_t) ((c * V_PATCH + y) * V_PATCH + x) * V_W], a, V_W, out);
+        const float a = lut.v[px[((size_t) y * (size_t) p.vw * V_PATCH + (size_t) x) * 3 + (size_t) c]];
+        mad1(patch_ + (size_t) ((c * V_PATCH + y) * V_PATCH + x) * V_W, a, V_W, out);
     }
 }
 
 void Vision::turns(int n, float * out) {
-    for (int p = 0; p < n; ++p) for (int i = 0; i < 16; ++i) { const float a = (float) p * (1.0f / std::pow(10000.0f, (float) i / 16.0f)); out[p * 32 + i] = std::cos(a); out[p * 32 + 16 + i] = std::sin(a); }
+    float inv[16];
+    for (int i = 0; i < 16; ++i) inv[i] = 1.0f / std::pow(10000.0f, (float) i / 16.0f);
+    for (int p = 0; p < n; ++p) for (int i = 0; i < 16; ++i) { const float a = (float) p * inv[i]; out[p * 32 + i] = std::cos(a); out[p * 32 + 16 + i] = std::sin(a); }
 }
 
 void Vision::finish(Picture & p, const uint16_t * j) const {

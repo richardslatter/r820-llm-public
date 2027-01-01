@@ -106,7 +106,7 @@ inline float to_i16(const float * x, int16_t * q, int n) {
     __m256 m = _mm256_setzero_ps();
     for (int i = 0; i < n; i += 8) m = _mm256_max_ps(m, _mm256_andnot_ps(sign, _mm256_loadu_ps(x + i)));
     const float mx = hmax(m);
-    if (!(mx > 0.0f)) { memset(q, 0, (size_t) n * 2); return 0.0f; }
+    if (!(mx > 1e-35f)) { memset(q, 0, (size_t) n * 2); return 0.0f; }
     const float d = mx / 32767.0f;
     const __m256 id = _mm256_set1_ps(1.0f / d);
     for (int i = 0; i < n; i += 8) {

@@ -36,8 +36,16 @@ public:
     std::vector<std::string_view> strs(const std::string & key) const;
     size_t file_bytes() const { size_t s = 0; for (auto & m : maps_) s += m.len; return s; }
 private:
-    struct Map { char * p; size_t len; };
-    struct Val { uint32_t type; uint32_t etype; uint64_t n; const char * p; };
+    struct Map {
+        char * p = nullptr; size_t len = 0;
+        Map() = default;
+        Map(char * p_, size_t len_) : p(p_), len(len_) {}
+        Map(Map && o) noexcept : p(o.p), len(o.len) { o.p = nullptr; o.len = 0; }
+        Map & operator=(Map &&) = delete;
+        Map(const Map &) = delete;
+        ~Map();
+    };
+    struct Val { uint32_t type; uint32_t etype; uint64_t n; const char * p; const char * end; };
     void open(const std::string & path, bool meta);
     std::vector<Map> maps_;
     std::map<std::string, Val, std::less<>> kv_;

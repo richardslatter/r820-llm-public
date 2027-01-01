@@ -1,5 +1,5 @@
 #pragma once
-// One conversation: prompt reuse, generation with drafts. The server calls it from one thread.
+// Conversations: prompt reuse, generation with drafts. The server calls it from one thread.
 #include "constraint.h"
 #include "vision.h"
 #include <cstdint>
@@ -10,6 +10,8 @@
 #include <vector>
 
 namespace rx {
+
+constexpr int N_CHATS = 4;               // that run side by side; the engine's lanes
 
 struct Sampling {
     float temp = 1.0f, dynatemp_range = 0.0f, dynatemp_exp = 1.0f;
@@ -52,13 +54,15 @@ struct GenRequest {
     Sampling sampling;
     std::unique_ptr<Constraint> constraint; // or nullptr
     bool     cache_prompt = true;
+    int      fixed = 0;                  // tokens at the start that other chats are likely to start with too (0: unknown)
     std::function<bool()> alive;         // false: the client has left (asked often while the prompt is read)
 };
 
 struct GenStats {
     int    prompt_n = 0, cached_n = 0;   // tokens read, tokens reused
+    int    held = 0;                     // tokens of the conversation
     int    predicted_n = 0, draft_n = 0, draft_accepted = 0;
-    int    drafted_at[8] = {}, accepted_at[8] = {}; // by place in the draft
+    int    drafted_at[16] = {}, accepted_at[16] = {}; // by place in the draft
     double prompt_ms = 0, predicted_ms = 0;
     int64_t seed = 0;
 };
@@ -70,10 +74,16 @@ public:
     virtual ~Session() = default;
     // on_prompt(tokens read so far, tokens to read, tokens reused): false cancels.
     // on_tokens(new tokens): false stops (a stop string, a dropped client). Stats are current whenever a callback runs.
-    // Throws std::runtime_error; the session stays usable.
+    // Throws std::runtime_error; the session stays usable. Inside a job of start() others run while it waits for its turn.
     virtual Stop generate(GenRequest & r, GenStats & st,
                           const std::function<bool(int, int, int)> & on_prompt,
                           const std::function<bool(const TokenOut *, int)> & on_tokens) = 0;
+    // Jobs that run side by side, each with at most one generate() at a time. A job must not throw.
+    virtual void start(std::function<void()> job) = 0;
+    virtual int  running() const = 0;
+    virtual void pump() = 0;             // one turn: a shared step, or a piece of a prompt
+    virtual void aside(const std::function<void()> & f) = 0; // inside a job: f on a thread of its own, while the others go on
+    std::function<bool()> waiting;       // is there a job that could start now? A long prompt then makes a break
     virtual int  n_ctx() const = 0;
     virtual int  n_past() const = 0;     // tokens held
     virtual std::vector<int32_t> tokens() const = 0;

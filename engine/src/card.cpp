@@ -39,7 +39,7 @@ Card::Card(const Gguf & gt, const Gguf * gd, const CardPlan & p, Pool & pool) : 
     const Gguf & g = gt;
     GpuMisc m{{-1, -1}, -1, 0, 0};
     if (p.engram) for (int e = 0; e < 2; ++e) m.engram[e] = mat(g.get("blk." + std::to_string(e ? 14 : 1) + ".engram_kv.weight"), NG_IN / 256, 0, (S + 1) * E);
-    head_row0 = N_VOCAB - (int) (p.head * N_VOCAB / N_THREAD) * N_THREAD; head_rows = N_VOCAB - head_row0;
+    head_row0 = N_VOCAB - (int) (p.head * N_VOCAB / N_THREAD) * N_THREAD; head_all = head_rows = N_VOCAB - head_row0;
     if (head_rows > 0) { m.head = mat(g.get("output.weight"), E / 256, head_row0, head_rows); m.head_ng = head_rows / 4; }
     bytes = (size_t) at;
 
@@ -63,8 +63,8 @@ Card::Card(const Gguf & gt, const Gguf * gd, const CardPlan & p, Pool & pool) : 
     gpu_layers(g_, layers_.data(), N_ALL, m);
 
     owner_.assign((size_t) p.pool_rows, -1); used_.assign((size_t) p.pool_rows, 0);
-    ropes = (float *) gpu_pin_alloc(MAX_STEP * 2 * ROT * 4, 1);
-    for (int i = 0; i < 8; ++i) picks[i] = (GpuPick *) gpu_pin_alloc(sizeof(GpuPick), 1);
+    step = (GpuStep *) gpu_pin_alloc(sizeof(GpuStep), 1);
+    for (int i = 0; i < 8; ++i) picks[i] = (GpuPick *) gpu_pin_alloc(sizeof(GpuPick) * N_LANE, 1);
     for (auto & l : lists) l = (GpuAttIn *) gpu_pin_alloc(sizeof(GpuAttIn), 1);
     same = (GpuAttIn *) gpu_pin_alloc(sizeof(GpuAttIn), 1); same->same = 1;
     rows = (GpuAttIn *) gpu_pin_alloc(sizeof(GpuAttIn), 1);
@@ -73,7 +73,8 @@ Card::Card(const Gguf & gt, const Gguf * gd, const CardPlan & p, Pool & pool) : 
 
 Card::~Card() { gpu_close(g_); }
 
-int Card::slot(int st, int row, const int16_t * src, float d, GpuAttIn & in) {
+int Card::slot(int id, int st, int row, const int16_t * src, float d, GpuAttIn & in) {
+    st += id * 4;
     auto & w = where_[st];
     if ((size_t) row >= w.size()) w.resize(std::max<size_t>((size_t) row + 1024, w.size() * 2), -1);
     int s = w[(size_t) row];
@@ -82,16 +83,34 @@ int Card::slot(int st, int row, const int16_t * src, float d, GpuAttIn & in) {
         s = hand_; hand_ = (hand_ + 1) % (int) owner_.size();
         if (const int64_t o = owner_[(size_t) s]; o >= 0) where_[o >> 32][(size_t) (o & 0xffffffff)] = -1;
         owner_[(size_t) s] = (int64_t) st << 32 | row; w[(size_t) row] = s;
-        in.up[in.n_up++] = {src, d, N_ALL * 256 + s};
+        in.up[in.n_up++] = {src, d, pool0 + s};
     }
     used_[(size_t) s] = tick_;
     return s;
 }
-void Card::forget(int st, int row) {
-    auto & w = where_[st];
+void Card::forget(int id, int st, int row) {
+    auto & w = where_[id * 4 + st];
     if ((size_t) row >= w.size() || w[(size_t) row] < 0) return;
     owner_[(size_t) w[(size_t) row]] = -1; w[(size_t) row] = -1;
 }
-void Card::forget_all() { for (auto & w : where_) std::fill(w.begin(), w.end(), -1); std::fill(owner_.begin(), owner_.end(), -1); for (int & k : keys_held) k = 0; }
+void Card::forget(int id) {
+    for (int s = 0; s < 4; ++s) { keys_held[id][s] = 0; for (int32_t & x : where_[id * 4 + s]) if (x >= 0) owner_[(size_t) x] = -1, x = -1; }
+}
+void Card::forget_all() { for (auto & w : where_) std::fill(w.begin(), w.end(), -1); std::fill(owner_.begin(), owner_.end(), -1); for (auto & k : keys_held) for (int & x : k) x = 0; for (int & r : room_) r = 0; }
+
+bool Card::rooms(const int * need, bool shared) {
+    if (!shared) { key0[0] = 0; return need[0] <= plan.key_tokens; }
+    bool fit = true; int sum = 0, n = 0;
+    for (int i = 0; i < N_LANE; ++i) { fit = fit && need[i] <= room_[i]; sum += need[i]; n += need[i] > 0; }
+    if (fit) return true;
+    const int spare = (plan.key_tokens - sum) / std::max(1, n) - 2; if (spare < 0) return false;
+    int at = 0;
+    for (int i = 0; i < N_LANE; ++i) {
+        const int r = need[i] ? (need[i] + spare + 1) & ~1 : 0; // without room: others write over its keys
+        if (key0[i] != at || !r) { key0[i] = at; for (int & k : keys_held[i]) k = 0; }
+        room_[i] = r; at += r;
+    }
+    return true;
+}
 
 } // namespace rx

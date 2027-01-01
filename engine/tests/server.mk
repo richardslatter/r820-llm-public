@@ -3,12 +3,12 @@
 CXX ?= g++
 BASE := -march=sandybridge -std=c++20 -Wall -Wextra -DWEBUI_HTML='"../src/webui.html"'
 B := build_srv
-OBJ := server_mock server http sampler tokenizer chat grammar picture image
+OBJ := server_mock server numa http sampler tokenizer chat grammar picture image
 HDR := $(wildcard ../src/*.h) server_stub.h
 FLAGS_rel := -O2
 FLAGS_san := -O1 -g -fsanitize=address,undefined -fno-sanitize-recover=undefined
 FLAGS_tsan := -O1 -g -fsanitize=thread
-PARTS := shapes stream text queue drop http slots misc load
+PARTS := shapes stream text queue side guard drop http slots misc load
 SAMPLER := noise chain repeat state speed
 
 check: $(PARTS:%=rel-%) $(SAMPLER:%=sampler-%)

@@ -1,9 +1,9 @@
 [Unit]
-Description=LLM inference host tuning (governor, THP)
+Description=LLM inference host tuning (governor, EPB, THP, NIC IRQ)
 After=multi-user.target
 [Service]
 Type=oneshot
 RemainAfterExit=yes
-ExecStart=/bin/sh -c "for g in /sys/devices/system/cpu/cpu*/cpufreq/scaling_governor; do echo performance > $g; done; echo always > /sys/kernel/mm/transparent_hugepage/enabled; echo defer+madvise > /sys/kernel/mm/transparent_hugepage/defrag"
+ExecStart=/bin/sh -c 'for g in /sys/devices/system/cpu/cpu*/cpufreq/scaling_governor; do echo performance > "$g"; done; for e in /sys/devices/system/cpu/cpu*/power/energy_perf_bias; do [ -w "$e" ] && echo 0 > "$e"; done; echo always > /sys/kernel/mm/transparent_hugepage/enabled; echo defer+madvise > /sys/kernel/mm/transparent_hugepage/defrag; for irq in $(grep -F eno1 /proc/interrupts | cut -d: -f1); do echo 32 > /proc/irq/$irq/smp_affinity_list 2>/dev/null || true; done'
 [Install]
 WantedBy=multi-user.target

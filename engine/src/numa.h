@@ -81,6 +81,7 @@ private:
 
 struct Range { int b, e; };
 inline Range split(int n, int parts, int i) { return { (int) ((int64_t) n * i / parts), (int) ((int64_t) n * (i + 1) / parts) }; }
+inline Range split4(int n, int parts, int i) { const Range r = split(n / 4, parts, i); return { r.b * 4, r.e * 4 }; } // whole groups of four rows
 
 inline double now_ms() {
     timespec ts; clock_gettime(CLOCK_MONOTONIC, &ts);

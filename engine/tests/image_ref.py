@@ -25,7 +25,9 @@ def raw(im):
 
 def alpha(name):
     """the alpha channel, or - if all of it is opaque; image.cpp keeps none of a BMP's"""
-    a = b"" if name.endswith(".bmp") else Image.open(f"{out}/{name}").convert("RGBA").getchannel("A").tobytes()
+    im = Image.open(f"{out}/{name}")
+    if im.mode.startswith("I"): a = np.where(np.asarray(im) == im.info.get("transparency", -1), 0, 255).astype("uint8").tobytes()
+    else: a = b"" if name.endswith(".bmp") else im.convert("RGBA").getchannel("A").tobytes()
     if a.count(255) == len(a):
         return "-"
     file = hashlib.sha1(a).hexdigest()[:16] + ".a"
@@ -38,7 +40,8 @@ def case(name, data, pads=()):
     """a file, and the sizes to pad it to; Pillow says what should come out"""
     open(f"{out}/{name}", "wb").write(data)
     try:
-        im = Image.open(f"{out}/{name}").convert("RGB")
+        im = ImageOps.exif_transpose(Image.open(f"{out}/{name}"))  # upright, and grey of 16 bits by its high byte: not as the published code
+        im = (Image.fromarray((np.asarray(im) >> 8).astype("uint8")) if im.mode.startswith("I") else im).convert("RGB")
     except Exception:
         cases.append(f"throws {name}")
         return

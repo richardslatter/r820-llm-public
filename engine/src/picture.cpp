@@ -27,9 +27,9 @@ std::shared_ptr<Picture> Pictures::get(std::string_view file) {
     auto p = std::make_shared<Picture>();
     p->id = file.size(); size_t i = 0;
     for (uint64_t v; i + 8 <= file.size(); i += 8) { memcpy(&v, file.data() + i, 8); p->id = noise_mix(p->id ^ v); }
-    uint64_t v = 0; memcpy(&v, file.data() + i, file.size() - i); p->id = noise_mix(p->id ^ v);
-    std::lock_guard g(mu_);
-    for (size_t k = 0; k < v_.size(); ++k) if (v_[k]->id == p->id) { std::rotate(v_.begin() + (long) k, v_.begin() + (long) k + 1, v_.end()); return v_.back(); }
+    uint64_t v = 0; if (i < file.size()) memcpy(&v, file.data() + i, file.size() - i); p->id = noise_mix(p->id ^ v);
+    const auto known = [&]() -> std::shared_ptr<Picture> { for (size_t k = 0; k < v_.size(); ++k) if (v_[k]->id == p->id) { std::rotate(v_.begin() + (long) k, v_.begin() + (long) k + 1, v_.end()); return v_.back(); } return nullptr; };
+    { std::lock_guard g(mu_); if (auto q = known()) return q; }
     Pixels px = image_decode(file);
     if (!px.a.empty()) { // see-through: on white, or on black when what shows is light. The published code drops the alpha, and black text on nothing is then black on black
         uint64_t light = 0, all = 0; for (size_t i = 0; i < px.a.size(); ++i) { const uint8_t * c = &px.rgb[i * 3]; light += px.a[i] * (uint64_t) (299 * c[0] + 587 * c[1] + 114 * c[2]); all += px.a[i]; }
@@ -39,7 +39,8 @@ std::shared_ptr<Picture> Pictures::get(std::string_view file) {
     picture_grid(px.w, px.h, p->vh, p->vw);
     if (p->vh < 1 || p->vw < 1) throw std::runtime_error("the image is too narrow");
     p->rgb = image_pad(px, p->vw * V_PATCH, p->vh * V_PATCH).rgb;
-    v_.push_back(p); if (v_.size() > 64) v_.erase(v_.begin());
+    std::lock_guard g(mu_); if (auto q = known()) return q;
+    v_.push_back(p); if (v_.size() > 512) v_.erase(v_.begin());
     return p;
 }
 

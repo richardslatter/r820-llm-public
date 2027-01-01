@@ -59,6 +59,7 @@ static void verdicts(const std::string & file, const char * key) {
             const std::string s = r.at(key).dump();
             if (r.has("schema")) { // where this conversion is wider or stricter on purpose
                 if (t.rfind("-0", 0) == 0 && s.find("imum") != s.npos && got == 0) { ++zero; continue; }            // -0 is not in a range of integers
+                if (double v; got > want && Json::parse(t).is_num() && (v = Json::parse(t).as_num(), std::fabs(v) >= 1e16 || t.find_first_of("eE") != t.npos)) { ++wider; continue; } // more digits, zeros before an exponent
                 if (got > want && t.find("\"an\":") != t.npos) { ++wider; continue; }                                 // a key that begins like a named one
             }
             ++bad; std::cout << key << " " << s << "\n  text " << Json(t).dump() << ": got " << got << ", ref " << want << "\n";

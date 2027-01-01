@@ -11,8 +11,10 @@
 #include <deque>
 #include <fcntl.h>
 #include <filesystem>
+#include <future>
 #include <map>
 #include <mutex>
+#include <poll.h>
 #include <random>
 #include <spawn.h>
 #include <sys/wait.h>
@@ -44,7 +46,7 @@ struct ApiError : std::runtime_error {
 ApiError invalid(const std::string & m) { return {400, "invalid_request_error", m}; }
 ApiError unsupported(const std::string & m) { return {501, "not_supported_error", m}; }
 
-Json error_json(const std::exception & e) { // anything that is not an ApiError: the old server answers bad requests with 500 too
+Json error_json(const std::exception & e) {
     const auto * a = dynamic_cast<const ApiError *>(&e);
     Json j = obj({{"code", a ? a->code : 500}, {"message", e.what()}, {"type", a ? a->type : "server_error"}});
     if (a && a->extra.is_obj()) for (auto & m : a->extra.obj()) j[m.first] = m.second;
@@ -94,6 +96,8 @@ Json image_part_of(const Json & block) { // of the Messages API
     return image_part(is_type(src, "url") ? field(src, "url", "") : "data:" + field(src, "media_type", "image/jpeg") + ";base64," + field(src, "data", ""));
 }
 
+constexpr int MOST_PROBS = 100; // alternatives listed with a token
+
 // ---- pictures ----
 
 std::string from_base64(std::string_view s) {
@@ -107,18 +111,26 @@ std::string from_base64(std::string_view s) {
     }
     return o;
 }
-std::string fetch(const std::string & url) { // curl does TLS
+std::string fetch(const std::string & url, const std::function<bool()> & wanted) { // curl does TLS
     constexpr size_t MOST = 64 << 20; int fd[2]; if (pipe2(fd, O_CLOEXEC) != 0) throw std::runtime_error("no pipe");
-    const std::string most = std::to_string(MOST); const char * argv[] = {"curl", "-sSfL", "--proto", "=http,https", "--max-redirs", "5", "--max-time", "30", "--max-filesize", most.c_str(), "--", url.c_str(), nullptr};
+    const std::string most = std::to_string(MOST); const char * argv[] = {"curl", "-gsSfL", "--proto", "=http,https", "--max-redirs", "5", "--max-time", "30", "--max-filesize", most.c_str(), "--", url.c_str(), nullptr};
     posix_spawn_file_actions_t a; posix_spawn_file_actions_init(&a); posix_spawn_file_actions_adddup2(&a, fd[1], 1); posix_spawn_file_actions_addopen(&a, 0, "/dev/null", O_RDONLY, 0);
     pid_t pid; const int e = posix_spawnp(&pid, "curl", &a, nullptr, (char **) argv, environ); posix_spawn_file_actions_destroy(&a); close(fd[1]);
-    std::string o; char b[65536]; if (e == 0) for (ssize_t n; o.size() <= MOST && ((n = read(fd[0], b, sizeof b)) > 0 || (n < 0 && errno == EINTR)); ) if (n > 0) o.append(b, (size_t) n);
+    std::string o; char b[65536]; if (e == 0) for (ssize_t n = 1; o.size() <= MOST && n != 0; ) {
+        pollfd w{fd[0], POLLIN, 0}; if (poll(&w, 1, 200) > 0) { if ((n = read(fd[0], b, sizeof b)) > 0) o.append(b, (size_t) n); else if (n < 0 && errno != EINTR) break; }
+        if (!wanted()) { kill(pid, SIGTERM); break; }
+    }
     close(fd[0]); int st = -1; if (e == 0) while (waitpid(pid, &st, 0) < 0 && errno == EINTR) {}
     if (e || st != 0 || o.size() > MOST) throw invalid("the image could not be fetched: " + url.substr(0, 200));
     return o;
 }
-std::string picture_file(const std::string & url) {
-    if (url.rfind("http://", 0) == 0 || url.rfind("https://", 0) == 0) return fetch(url);
+std::string picture_file(const std::string & url, const std::function<bool()> & wanted) {
+    if (url.rfind("http://", 0) == 0 || url.rfind("https://", 0) == 0) { // once: a chat names its pictures again with every turn
+        struct Seen { std::string url, file; time_t t; }; static std::mutex mu; static std::deque<Seen> seen; // for ten minutes: what is behind it may change
+        { std::lock_guard g(mu); std::erase_if(seen, [](const Seen & s) { return time(nullptr) - s.t > 600; }); for (auto & s : seen) if (s.url == url) return s.file; }
+        std::string f = fetch(url, wanted); std::lock_guard g(mu); seen.push_back({url, f, time(nullptr)}); if (seen.size() > 64) seen.pop_front();
+        return f;
+    }
     const size_t c = url.find(','); if (url.rfind("data:", 0) != 0 || c == url.npos || url.compare(c - std::min<size_t>(c, 7), 7, ";base64") != 0) throw invalid("image_url must be a base64 data URL or an http(s) one");
     return from_base64(std::string_view(url).substr(c + 1));
 }
@@ -187,7 +199,7 @@ Json from_responses(const Json & in) {
     }
     if (const Json c = member(in, "tool_choice"); is_type(c, "function")) out["tool_choice"] = obj({{"type", "function"}, {"function", obj({{"name", member(c, "name")}})}});
     if (in.has("max_output_tokens")) out["max_tokens"] = in.at("max_output_tokens");
-    if (const Json e = member(member(in, "reasoning"), "effort"); e.is_str()) out["reasoning_effort"] = e;
+    if (const Json e = member(member(in, "reasoning"), "effort"); !e.is_null()) out["reasoning_effort"] = e;
     if (const Json f = member(member(in, "text"), "format"); is_type(f, "json_schema")) out["response_format"] = obj({{"type", "json_schema"}, {"json_schema", f}});
     else if (is_type(f, "json_object")) out["response_format"] = f;
     return out;
@@ -197,7 +209,7 @@ Json from_messages(const Json & in) {
     Json msgs = list();
     if (const Json sys = member(in, "system"); !sys.is_null()) {
         std::string s = sys.is_str() ? sys.as_str() : "";
-        if (sys.is_arr()) for (const Json & b : sys.arr()) if (is_type(b, "text")) if (const std::string t = field(b, "text", ""); t.rfind("x-anthropic-", 0) != 0) s += t; // billing header, changes per request
+        if (sys.is_arr()) for (const Json & b : sys.arr()) if (is_type(b, "text")) if (const std::string t = field(b, "text", ""); t.rfind("x-anthropic-", 0) != 0) s += (s.empty() ? "" : "\n\n") + t; // billing header, changes per request
         msgs.push(obj({{"role", "system"}, {"content", s}}));
     }
     const Json * messages = in.find("messages");
@@ -218,11 +230,12 @@ Json from_messages(const Json & in) {
             } else if (t == "tool_result") {
                 const Json c = member(b, "content"); std::string text = c.is_str() ? c.as_str() : ""; Json some = list(); bool pics = false;
                 if (c.is_arr()) for (const Json & p : c.arr()) {
-                    if (is_type(p, "text")) { text += field(p, "text", ""); some.push(text_part(field(p, "text", ""))); }
+                    if (is_type(p, "text")) { if (!text.empty()) text += "\n\n"; text += field(p, "text", ""); some.push(text_part(field(p, "text", ""))); }
                     else if (is_type(p, "image")) { some.push(image_part_of(p)); pics = true; }
+                    else { const std::string x = "[Unsupported " + field(p, "type", "") + "]"; text += (text.empty() ? "" : "\n\n") + x; some.push(text_part(x)); }
                 }
                 results.push(obj({{"role", "tool"}, {"tool_call_id", field(b, "tool_use_id", "")}, {"content", pics ? some : Json(text)}}));
-            }
+            } else if (field(m, "role", "") == "user") parts.push(text_part("[Unsupported " + t + "]"));
         }
         Json msg = obj({{"role", member(m, "role")}, {"content", parts.size() ? parts : Json("")}});
         const bool any = parts.size() || calls.size() || !reasoning.empty();
@@ -256,7 +269,8 @@ Json from_messages(const Json & in) {
         if (!kw.is_obj()) kw = Json::object();
         if (!mode.empty() && !kw.has("enable_thinking")) kw["enable_thinking"] = mode != "disabled";
     }
-    if (const Json e = member(member(in, "output_config"), "effort"); e.is_str()) out["reasoning_effort"] = e;
+    if (const Json e = member(member(in, "output_config"), "effort"); !e.is_null()) out["reasoning_effort"] = e;
+    if (const Json f = member(member(in, "output_config"), "format"); is_type(f, "json_schema")) out["response_format"] = obj({{"type", "json_schema"}, {"json_schema", obj({{"schema", member(f, "schema")}})}});
     return out;
 }
 
@@ -316,7 +330,7 @@ struct Outlet {
 struct Gen {
     enum Api { Raw, Text, Chat, Responses, Messages } api = Raw;
     Sampling s;
-    int limit = -1, budget = -1;
+    int limit = -1, budget = -1, fixed = 0;
     bool stream = false, usage = false, token_timings = false, progress = false, cache = true, infill = false;
     bool think_in_content = false;           // reasoning_format "none"
     std::vector<std::string> stop;
@@ -350,23 +364,28 @@ Json settings_json(const ServerConfig & cfg, int n_ctx, const Gen * g, int64_t s
 }
 
 // What /slots, /health and /metrics show. The session belongs to one thread; this copy is for the other one.
-struct Status {
-    std::mutex mu;
+struct Slot {
     bool busy = false, eos = false, word = false, limited = false;
     long task = -1; int n_prompt = 0, n_read = 0, n_cached = 0, n_out = 0, limit = -1;
     std::string stop_word; Json prompt, settings;
     std::vector<int32_t> held;               // tokens of the conversation
+};
+struct Status {
+    std::mutex mu;
+    Slot slot[N_CHATS];
     int64_t prompt_total = 0, out_total = 0, requests = 0, drafted = 0, accepted = 0; double prompt_ms = 0, out_ms = 0;
     double last_read = 0, last_write = 0;    // tokens/s of the last request
+    int busy() const { int n = 0; for (auto & s : slot) n += s.busy; return n; }
 };
 
 class Api {
 public:
     Api(const ServerConfig & c, Session & s, const Tokenizer & t) : cfg_(c), ses_(s), tok_(t), n_ctx_(c.n_ctx > 0 ? c.n_ctx : s.n_ctx()) {
-        for (const char * m : {"<think>", "</think>", "｜DSML｜"}) if (const int32_t id = t.find(m); id >= 0) markers_.push_back(id);
+        for (const char * m : {"<think>", "</think>", "｜DSML｜", "<｜polygon｜>", "<｜/polygon｜>", "<｜point｜>", "<｜/point｜>", "<｜box｜>", "<｜/box｜>", "<｜ref｜>", "<｜/ref｜>"}) if (const int32_t id = t.find(m); id >= 0) markers_.push_back(id);
         for (size_t a = 0; a < c.api_key.size();) { const size_t e = std::min(c.api_key.find(',', a), c.api_key.size()); if (e > a) keys_.push_back(c.api_key.substr(a, e - a)); a = e + 1; }
-        st_.settings = settings_json(cfg_, n_ctx_, nullptr, 4294967295);
-        st_.held = s.tokens();
+        for (Slot & x : st_.slot) x.settings = settings_json(cfg_, n_ctx_, nullptr, 4294967295);
+        st_.slot[0].held = s.tokens();
+        ses_.waiting = [this] { std::lock_guard g(mu_); return !queue_.empty() && !queue_.front().alone && ses_.running() < cfg_.chats; };
     }
 
     int run();
@@ -382,11 +401,12 @@ private:
     std::vector<std::string> keys_;
     std::unique_ptr<HttpServer> http_;
     std::mutex mu_; std::condition_variable cv_;
-    struct Job { Call call; std::function<void()> run; HttpHeaders cors; Gen::Api api; };
+    struct Job { Call call; std::function<void()> run; HttpHeaders cors; Gen::Api api; bool alone = false; }; // alone: only while no chat runs
     std::deque<Job> queue_; bool stopping_ = false, worker_done_ = false;
     std::atomic<bool> cancel_{false};
     Status st_; long n_tasks_ = 0;
     const int64_t t_start_ = time(nullptr);
+    std::vector<std::future<void>> aside_;   // of the I/O thread; last, so that they end first
 
     friend class Run;
 
@@ -407,13 +427,18 @@ private:
         call.end();
     }
 
-    void push(const Ctx & c, Gen::Api api, std::function<void()> f) {
+    void push(const Ctx & c, Gen::Api api, std::function<void()> f, bool alone = false) {
         {
             std::lock_guard g(mu_);
             if (stopping_) throw ApiError(503, "unavailable_error", "The server is shutting down");
-            queue_.push_back({c.call, std::move(f), c.cors, api});
+            queue_.push_back({c.call, std::move(f), c.cors, api, alone});
         }
         cv_.notify_one();
+    }
+
+    void aside(const Ctx & c, Gen::Api api, std::function<Json()> f) { // on a thread of its own: pictures may have to be fetched
+        std::erase_if(aside_, [](auto & t) { return t.wait_for(std::chrono::seconds(0)) == std::future_status::ready; });
+        aside_.push_back(std::async(std::launch::async, [f = std::move(f), call = c.call, cors = c.cors, api] { try { call->respond(json_response(f(), 200, cors)); } catch (const std::exception & e) { fail(*call, e, api, cors); } }));
     }
 
     // ---- requests ----
@@ -425,6 +450,7 @@ private:
 
     Json body(const Ctx & c) const {
         if (c.req.body.empty()) throw std::runtime_error("[json.exception.parse_error.101] parse error: attempting to parse an empty input; check that your input string or stream contains the expected JSON");
+        if (c.req.body.find('\xfe') != std::string::npos || c.req.body.find('\xff') != std::string::npos) throw invalid("the body is not UTF-8");
         try { return Json::parse(c.req.body); } catch (const JsonError & e) { throw std::runtime_error(std::string("[json.exception.parse_error.101] parse error: ") + e.what()); }
     }
     Gen common(const Json & b, Gen::Api api) const;
@@ -433,13 +459,17 @@ private:
         if (g.prefill.find(IMAGE_MARK) != std::string::npos) throw std::runtime_error("a started answer cannot hold an image");
         ChatPrompt p = render_chat(g.chat); p.text += g.prefill; return p;
     }
-    std::vector<int32_t> tokens(const ChatPrompt & p, std::vector<PictureAt> & at) { // with the places of the pictures filled in
+    std::vector<int32_t> tokens(const ChatPrompt & p, std::vector<PictureAt> & at, const HttpCall & call, int * fixed = nullptr) { // with the places of the pictures filled in
         std::vector<int32_t> t; size_t from = 0;
-        const auto put = [&](size_t to) { const auto e = tok_.encode(std::string_view(p.text).substr(from, to - from), true); t.insert(t.end(), e.begin(), e.end()); };
+        const auto plain = [&](size_t to) { const auto e = tok_.encode(std::string_view(p.text).substr(from, to - from), false); t.insert(t.end(), e.begin(), e.end()); from = to; };
+        auto sp = p.special.begin();
+        const auto put = [&](size_t to) { for (; sp != p.special.end() && sp->first < to; ++sp) { plain(sp->first); const int32_t id = tok_.find(std::string_view(p.text).substr(from, sp->second)); if (id >= 0) t.push_back(id); else plain(from + sp->second); from += sp->second; } plain(to); };
+        if (fixed && p.fixed && (p.images.empty() || p.images[0].at > p.fixed)) { put(p.fixed); *fixed = (int) t.size(); }
         for (const ChatPrompt::Image & im : p.images) {
             put(im.at); from = im.at + IMAGE_MARK.size();
-            std::shared_ptr<Picture> pic; const std::string file = picture_file(im.url);
-            try { pic = pics_.get(file); } catch (const std::runtime_error & e) { throw invalid(e.what()); }
+            std::shared_ptr<Picture> pic;
+            const auto get = [&] { const std::string file = picture_file(im.url, [&] { return !cancel_ && !call.gone(); }); try { pic = pics_.get(file); } catch (const std::runtime_error & e) { throw invalid(e.what()); } };
+            if (fixed) ses_.aside(get); else get(); // fixed: this is a job of the session, and other chats run
             at.push_back({(int) t.size(), pic}); for (int k = 0; k < pic->tokens(); ++k) t.push_back(pic->token(k));
         }
         put(p.text.size());
@@ -516,10 +546,10 @@ private:
     Json timings() const {
         const double n = st_.prompt_n, p = st_.prompt_ms, m = std::max(st_.predicted_ms, 0.001);
         Json t = obj({{"prompt_n", st_.prompt_n}, {"prompt_ms", p}, {"prompt_per_token_ms", n > 0 ? p / n : 0.0}, {"prompt_per_second", p > 0 ? 1e3 / p * n : 0.0}, {"predicted_n", n_}, {"predicted_ms", m}, {"predicted_per_token_ms", n_ > 0 ? m / n_ : 0.0},
-            {"predicted_per_second", 1e3 / m * n_}, {"n_ctx", a_.n_ctx_}, {"n_past", a_.ses_.n_past()}});
+            {"predicted_per_second", 1e3 / m * n_}, {"n_ctx", a_.n_ctx_}, {"n_past", st_.held}});
         if (st_.draft_n > 0) {
             Json by = list();
-            for (int i = 0; i < 8 && st_.drafted_at[i] > 0; ++i) by.push(obj({{"depth", i + 1}, {"draft_n", st_.drafted_at[i]}, {"draft_n_accepted", st_.accepted_at[i]}}));
+            for (int i = 0; i < 16 && st_.drafted_at[i] > 0; ++i) by.push(obj({{"depth", i + 1}, {"draft_n", st_.drafted_at[i]}, {"draft_n_accepted", st_.accepted_at[i]}}));
             t["draft_n"] = st_.draft_n; t["draft_n_accepted"] = st_.draft_accepted; t["draft_by_depth"] = by;
         }
         return t;
@@ -699,7 +729,7 @@ void Run::token(const TokenOut & t) {
 
 Json Run::native_final() const {
     Json j = obj({{"content", g_.stream ? "" : out_.text}, {"generated_text", out_.text}, {"id_slot", 0}, {"stop", true}, {"model", a_.cfg_.alias}, {"tokens_predicted", n_}, {"tokens_evaluated", prompt_.size()}, {"generation_settings", g_.settings},
-        {"prompt", shown_}, {"truncated", truncated_}, {"stopped_eos", end_ == End::Eos}, {"stopped_word", end_ == End::Word}, {"stopped_limit", end_ == End::Limit}, {"stopping_word", out_.word}, {"tokens_cached", a_.ses_.n_past()}, {"timings", timings()}});
+        {"prompt", shown_}, {"truncated", truncated_}, {"stopped_eos", end_ == End::Eos}, {"stopped_word", end_ == End::Word}, {"stopped_limit", end_ == End::Limit}, {"stopping_word", out_.word}, {"tokens_cached", st_.held}, {"timings", timings()}});
     if (g_.s.n_probs > 0) j["completion_probabilities"] = all_probs_;
     return j;
 }
@@ -743,9 +773,11 @@ Json Run::finish() {
             return obj({{"choices", list({ch})}, {"created", t}, {"model", g_.model}, {"object", "chat.completion"}, {"usage", usage()}, {"id", g_.id}, {"timings", timings()}});
         }
         case Gen::Responses: {
-            if (!g_.stream) return obj({{"completed_at", t}, {"created_at", t}, {"id", resp_id_}, {"model", g_.model}, {"object", "response"}, {"output", output_items()}, {"status", "completed"}, {"usage", usage_responses()}});
+            const bool cut = end_ == End::Limit; const char * const how = cut ? "incomplete" : "completed";
+            const Json why = cut ? obj({{"reason", "max_output_tokens"}}) : Json();
+            if (!g_.stream) return obj({{"completed_at", t}, {"created_at", t}, {"id", resp_id_}, {"model", g_.model}, {"object", "response"}, {"output", output_items()}, {"status", how}, {"incomplete_details", why}, {"usage", usage_responses()}});
             begin(); close();
-            emit("response.completed", {{"response", obj({{"id", resp_id_}, {"object", "response"}, {"created_at", t}, {"status", "completed"}, {"model", g_.model}, {"output", output_items()}, {"usage", usage_responses()}})}});
+            emit(cut ? "response.incomplete" : "response.completed", {{"response", obj({{"id", resp_id_}, {"object", "response"}, {"created_at", t}, {"status", how}, {"incomplete_details", why}, {"model", g_.model}, {"output", output_items()}, {"usage", usage_responses()}})}});
             break;
         }
         case Gen::Messages: {
@@ -770,23 +802,25 @@ Json Run::finish() {
 
 Json Run::exec(std::unique_ptr<Constraint> con, bool thinking_open) {
     if (g_.is_chat()) { parser_ = ChatParser::make(thinking_open, g_.chat.tools, g_.parse_tools()); think_open_ = thinking_open; }
-    Status & s = a_.st_;
+    Status & all = a_.st_; Slot * free = all.slot;
     {
-        std::lock_guard g(s.mu);
-        s.busy = true; s.eos = s.word = s.limited = false; s.stop_word.clear(); s.task = a_.n_tasks_++; s.n_prompt = (int) prompt_.size(); s.n_read = s.n_cached = s.n_out = 0; s.limit = g_.limit;
+        std::lock_guard g(all.mu);
+        while (free->busy && free < all.slot + N_CHATS - 1) ++free;
+        Slot & s = *free; s.busy = true; s.eos = s.word = s.limited = false; s.stop_word.clear(); s.task = a_.n_tasks_++; s.n_prompt = (int) prompt_.size(); s.n_read = s.n_cached = s.n_out = 0; s.limit = g_.limit;
         s.prompt = shown_; s.settings = g_.settings; s.held = prompt_;
     }
-    struct Idle { Api & a; ~Idle() { auto t = a.ses_.tokens(); std::lock_guard g(a.st_.mu); a.st_.busy = false; a.st_.held = std::move(t); } } idle{a_};
+    Slot & s = *free;
+    struct Idle { Status & a; Slot & s; ~Idle() { std::lock_guard g(a.mu); s.busy = false; } } idle{all, s};
 
     GenRequest r;
-    r.prompt = prompt_; r.pictures = std::move(pics_); r.max_tokens = g_.limit; r.sampling = g_.s; r.constraint = std::move(con); r.cache_prompt = g_.cache;
+    r.prompt = prompt_; r.pictures = std::move(pics_); r.max_tokens = g_.limit; r.sampling = g_.s; r.constraint = std::move(con); r.cache_prompt = g_.cache; r.fixed = g_.fixed;
     const auto t0 = Clock::now();
     const auto alive = [&] { return !a_.cancel_ && !call_.gone(); };
     r.alive = alive;
     Stop why = Stop::Eos;
     if (!prompt_.empty()) why = a_.ses_.generate(r, st_,
         [&](int done, int total, int cached) {
-            { std::lock_guard g(s.mu); s.n_read = done; s.n_cached = cached; }
+            { std::lock_guard g(all.mu); s.n_read = done; s.n_cached = cached; }
             if (g_.progress && g_.stream && alive()) {
                 const Json p = obj({{"total", prompt_.size()}, {"cache", cached}, {"processed", cached + done}, {"time_ms", (int64_t) ms_since(t0)}}); (void) total;
                 if (g_.api == Gen::Chat) { begin(); Json j = chunk(Json::object()); j["prompt_progress"] = p; emit(j); }
@@ -798,7 +832,7 @@ Json Run::exec(std::unique_ptr<Constraint> con, bool thinking_open) {
         [&](const TokenOut * t, int n) {
             const int had = n_;
             for (int i = 0; i < n && end_ == End::None; ++i) token(t[i]);
-            { std::lock_guard g(s.mu); s.n_out = n_; s.n_read = st_.prompt_n; s.n_cached = st_.cached_n; for (int i = 0; i < n_ - had; ++i) s.held.push_back(t[i].tok); }
+            { std::lock_guard g(all.mu); s.n_out = n_; s.n_read = st_.prompt_n; s.n_cached = st_.cached_n; for (int i = 0; i < n_ - had; ++i) s.held.push_back(t[i].tok); }
             return alive() && send() && end_ == End::None;
         });
     if (a_.cancel_) throw ApiError(503, "unavailable_error", "The server is shutting down");
@@ -807,11 +841,11 @@ Json Run::exec(std::unique_ptr<Constraint> con, bool thinking_open) {
     if (why == Stop::Eos && end_ == End::Eos) n_ = std::max(n_, st_.predicted_n); // a session that keeps the end token to itself
     const Json j = finish();
     {
-        std::lock_guard g(s.mu);
+        std::lock_guard g(all.mu);
         s.eos = end_ == End::Eos; s.word = end_ == End::Word; s.limited = end_ == End::Limit; s.stop_word = out_.word; s.n_out = n_;
-        s.prompt_total += st_.prompt_n; s.prompt_ms += st_.prompt_ms; s.out_total += n_; s.out_ms += st_.predicted_ms; s.drafted += st_.draft_n; s.accepted += st_.draft_accepted; ++s.requests;
-        s.last_read = st_.prompt_ms > 0 ? 1e3 * st_.prompt_n / st_.prompt_ms : 0; s.last_write = st_.predicted_ms > 0 ? 1e3 * n_ / st_.predicted_ms : 0;
-        printf("task %ld: read %d tokens (%d cached) at %.1f/s, wrote %d at %.2f/s, drafts %d of %d, %s\n", s.task, st_.prompt_n, st_.cached_n, s.last_read, n_, s.last_write, st_.draft_accepted, st_.draft_n,
+        all.prompt_total += st_.prompt_n; all.prompt_ms += st_.prompt_ms; all.out_total += n_; all.out_ms += st_.predicted_ms; all.drafted += st_.draft_n; all.accepted += st_.draft_accepted; ++all.requests;
+        all.last_read = st_.prompt_ms > 0 ? 1e3 * st_.prompt_n / st_.prompt_ms : 0; all.last_write = st_.predicted_ms > 0 ? 1e3 * n_ / st_.predicted_ms : 0;
+        printf("task %ld: read %d tokens (%d cached) at %.1f/s, wrote %d at %.2f/s, drafts %d of %d, %s\n", s.task, st_.prompt_n, st_.cached_n, all.last_read, n_, all.last_write, st_.draft_accepted, st_.draft_n,
             end_ == End::Eos ? "end" : end_ == End::Word ? "stop string" : "limit");
         fflush(stdout);
     }
@@ -840,16 +874,19 @@ Gen Api::common(const Json & b, Gen::Api api) const {
     if (const float x = field(b, "dry_base", s.dry_base); x >= 1.0f) s.dry_base = x;
     s.mirostat = field(b, "mirostat", s.mirostat); s.mirostat_tau = field(b, "mirostat_tau", s.mirostat_tau); s.mirostat_eta = field(b, "mirostat_eta", s.mirostat_eta);
     s.adaptive_target = field(b, "adaptive_target", s.adaptive_target); s.adaptive_decay = field(b, "adaptive_decay", s.adaptive_decay);
-    s.n_probs = std::clamp(field(b, "n_probs", 0), 0, tok_.size()); s.min_keep = field(b, "min_keep", s.min_keep); s.post_sampling_probs = field(b, "post_sampling_probs", false); s.ignore_eos = field(b, "ignore_eos", false);
+    s.n_probs = std::clamp(field(b, "n_probs", 0), 0, MOST_PROBS); s.min_keep = field(b, "min_keep", s.min_keep); s.post_sampling_probs = field(b, "post_sampling_probs", false); s.ignore_eos = field(b, "ignore_eos", false);
+    for (const float x : {s.temp, s.dynatemp_range, s.dynatemp_exp, s.top_p, s.min_p, s.tfs_z, s.typical_p, s.top_n_sigma, s.xtc_prob, s.xtc_threshold, s.repeat_penalty, s.presence_penalty, s.frequency_penalty, s.dry_multiplier, s.dry_base, s.mirostat_tau, s.mirostat_eta, s.adaptive_target, s.adaptive_decay})
+        if (!std::isfinite(x)) throw invalid("Error: non-finite sampling parameter");
     if (s.repeat_penalty <= 0.0f) throw invalid("Error: repeat_penalty must be > 0");
     if (s.repeat_last_n < -1) throw invalid("Error: repeat_last_n must be >= -1");
     if (s.dry_last_n < -1) throw invalid("Error: dry_penalty_last_n must be >= -1");
+    if (s.dry_allowed_length < 1) s.dry_allowed_length = 1;
     s.seed = field(b, "seed", s.seed);
     if (s.seed < 0 || s.seed == 4294967295) s.seed = random32() & 0x7fffffff;
 
     if (const Json * d = b.find("dry_sequence_breakers")) {
         s.dry_breakers.clear();
-        if (d->is_arr()) for (const Json & x : d->arr()) if (x.is_str()) s.dry_breakers.push_back(x.as_str());
+        if (d->is_arr()) for (const Json & x : d->arr()) if (x.is_str() && s.dry_breakers.size() < 64) s.dry_breakers.push_back(x.as_str());
         if (s.dry_breakers.empty()) throw invalid("Error: dry_sequence_breakers must be a non-empty array of strings");
     }
     if (const Json * l = b.find("logit_bias"); l && (l->is_arr() || l->is_obj())) { // [[id or text, bias or false], ...] or {"id or text": bias, ...}
@@ -857,11 +894,12 @@ Gen Api::common(const Json & b, Gen::Api api) const {
         const auto set = [&](const Json & key, const Json & v) {
             if (!v.is_num() && !(v.is_bool() && !v.as_bool())) return;
             const float x = v.is_num() ? (float) v.as_num() : -INFINITY;
+            if (v.is_num() && !std::isfinite(x)) throw invalid("Error: non-finite logit_bias");
             if (key.is_int()) { if (key.as_int() >= 0 && key.as_int() < tok_.size()) bias[(int32_t) key.as_int()] = x; }
             else if (key.is_str()) for (const int32_t t : tok_.encode(key.as_str(), false)) bias[t] = x;
         };
         if (l->is_arr()) { for (const Json & e : l->arr()) if (e.is_arr() && e.size() == 2) set(e[0], e[1]); }
-        else for (auto & [k, v] : l->obj()) { char * end; const long id = strtol(k.c_str(), &end, 10); set(!k.empty() && !*end ? Json(id) : Json(k), v); }
+        else for (auto & [k, v] : l->obj()) { char * end; const long id = !k.empty() && !std::isspace((unsigned char) k[0]) ? strtol(k.c_str(), &end, 10) : (end = const_cast<char *>(k.c_str()), 0); set(!k.empty() && !*end ? Json(id) : Json(k), v); }
         s.logit_bias.assign(bias.begin(), bias.end());
     }
     if (const Json * o = b.find("samplers"); o && (o->is_arr() || o->is_str())) {
@@ -911,9 +949,14 @@ Gen Api::chat_request(Json b, Gen::Api api) const {
     if (const std::string f = field(b, "reasoning_format", "deepseek"); f == "none") g.think_in_content = true;
     else if (f != "deepseek" && f != "deepseek-legacy" && f != "auto") throw std::runtime_error("Unknown reasoning format: " + f);
     if (c.kwargs.has("enable_thinking") && c.kwargs.at("enable_thinking").is_str()) throw std::runtime_error("invalid type for \"enable_thinking\" (expected boolean, got string)");
-    // the standard field for what the template takes as an argument
-    if (const std::string e = field(b, "reasoning_effort", ""); e == "none") { if (!c.kwargs.has("enable_thinking")) c.kwargs["enable_thinking"] = false; }
-    else if (!c.kwargs.has("reasoning_effort")) for (const char * k : {"minimal", "low", "medium", "high", "xhigh", "max"}) if (e == k) c.kwargs["reasoning_effort"] = e;
+    // the standard fields for what the template takes as arguments
+    if (const std::string t = field(member(b, "thinking"), "type", ""); !t.empty() && !c.kwargs.has("enable_thinking")) c.kwargs["enable_thinking"] = t != "disabled";
+    if (!c.kwargs.has("reasoning_effort")) {
+        const Json e = b.has_value("reasoning_effort") ? b.at("reasoning_effort") : member(member(b, "reasoning"), "effort");
+        if (e.is_int()) c.kwargs["reasoning_effort"] = e;
+        else for (const char * k : {"none", "minimal", "low", "medium", "high", "xhigh", "max"}) if (e == Json(k)) c.kwargs["reasoning_effort"] = e;
+    }
+    if (field(c.kwargs, "reasoning_effort", "") == "none" && !c.kwargs.has("enable_thinking")) c.kwargs["enable_thinking"] = false;
 
     if (c.messages.size() && field(c.messages.arr().back(), "role", "") == "assistant") { // a started answer to go on with
         const Json last = c.messages.arr().back();
@@ -930,7 +973,7 @@ Gen Api::chat_request(Json b, Gen::Api api) const {
     g.budget = field(b, "thinking_budget_tokens", -1);
     if (field(b, "logprobs", false)) {
         if (g.stream && c.tools.is_arr() && c.tools.size()) throw std::runtime_error("logprobs is not supported with tools + stream");
-        g.s.n_probs = std::clamp(field(b, "top_logprobs", 20), 0, tok_.size());
+        g.s.n_probs = std::clamp(field(b, "top_logprobs", 20), 0, MOST_PROBS);
         if (g.s.n_probs == 0) g.s.n_probs = 1; // the token's own probability is wanted all the same
     } else if (b.has_value("top_logprobs")) throw std::runtime_error("top_logprobs requires logprobs to be set to true");
     return g;
@@ -939,7 +982,7 @@ Gen Api::chat_request(Json b, Gen::Api api) const {
 // ---- the inference side ----
 
 void Api::generation(const Ctx & c, Gen g) {
-    if (g.stream && cfg_.keepalive_s > 0) c.call->heartbeat(stream_head(c.cors), ": keep-alive\n\n", cfg_.keepalive_s);
+    if (g.stream && cfg_.keepalive_s > 0) c.call->heartbeat(stream_head(c.cors), g.api == Gen::Messages ? "event: ping\ndata: {\"type\": \"ping\"}\n\n" : ": keep-alive\n\n", cfg_.keepalive_s);
     push(c, g.api, [this, g = std::make_shared<Gen>(std::move(g)), call = c.call, cors = c.cors] { run_generation(*g, *call, cors); });
 }
 
@@ -947,9 +990,9 @@ void Api::run_generation(Gen & g, HttpCall & call, const HttpHeaders & cors) {
     std::vector<std::vector<int32_t>> in; std::vector<Json> shown; std::vector<PictureAt> pics;
     bool thinking = false;
     if (g.is_chat()) {
-        ChatPrompt p = render(g);
+        ChatPrompt p; try { p = render(g); } catch (const ApiError &) { throw; } catch (const std::exception & e) { throw invalid(e.what()); }
         thinking = p.thinking_open;
-        in.push_back(tokens(p, pics)); shown.push_back(std::move(p.text));
+        in.push_back(tokens(p, pics, call, &g.fixed)); shown.push_back(std::move(p.text));
     } else if (g.infill) {
         std::vector<int32_t> t;
         const auto put = [&](const char * mark, const std::string & s) { t.push_back(tok_.find(mark)); const auto e = tok_.encode(s, false); t.insert(t.end(), e.begin(), e.end()); };
@@ -982,19 +1025,27 @@ void Api::run_generation(Gen & g, HttpCall & call, const HttpHeaders & cors) {
 }
 
 void Api::worker() {
-    for (;;) {
-        Job j;
-        {
-            std::unique_lock l(mu_);
-            cv_.wait(l, [&] { return stopping_ || !queue_.empty(); });
-            if (stopping_) return;
-            j = std::move(queue_.front()); queue_.pop_front();
-        }
-        if (j.call->gone()) continue;
-        try { j.run(); }
+    const auto run = [this](Job & j) {
+        if (j.call->gone()) return;
+        std::exception_ptr err; try { j.run(); } catch (...) { err = std::current_exception(); }
+        try { if (err) std::rethrow_exception(err); }
         catch (const std::exception & e) {
             if (!j.call->gone()) { fprintf(stderr, "request failed: %s\n", e.what()); fail(*j.call, e, j.api, j.cors); }
         }
+    };
+    for (;;) {
+        {
+            std::unique_lock l(mu_);
+            cv_.wait(l, [&] { return stopping_ || !queue_.empty() || ses_.running(); });
+            if (stopping_ && !ses_.running()) return;
+            while (!queue_.empty() && ses_.running() < cfg_.chats) {
+                if (queue_.front().alone && ses_.running()) break;
+                auto j = std::make_shared<Job>(std::move(queue_.front())); queue_.pop_front();
+                if (j->alone) { l.unlock(); run(*j); l.lock(); }
+                else ses_.start([run, j] { run(*j); });
+            }
+        }
+        ses_.pump();
     }
 }
 
@@ -1026,24 +1077,30 @@ void Api::slot_action(const Ctx & c) {
             else { j["n_restored"] = ses_.restore(path); j["n_read"] = bytes(); }
             j["timings"] = obj({{action == "save" ? "save_ms" : "restore_ms", ms_since(t)}});
         } catch (const std::exception & e) { throw invalid("Unable to " + action + " slot: " + e.what()); }
-        { auto h = ses_.tokens(); std::lock_guard g(st_.mu); st_.held = std::move(h); }
+        { auto h = ses_.tokens(); std::lock_guard g(st_.mu); st_.slot[0].held = std::move(h); }
         call->respond(json_response(j, 200, cors, kPlainJson));
-    });
+    }, true);
 }
 
 // ---- small endpoints ----
 
 Json Api::slots() {
     std::lock_guard g(st_.mu);
-    Json j = st_.settings;
-    j["id"] = 0; j["id_task"] = st_.task; j["state"] = (int) st_.busy; j["prompt"] = st_.prompt; j["n_prompt_tokens"] = st_.n_prompt; j["n_prompt_tokens_processed"] = st_.n_read;
-    j["next_token"] = obj({{"has_next_token", st_.busy || st_.task < 0}, {"n_remain", st_.limit < 0 ? -1 : st_.limit - st_.n_out}, {"n_decoded", st_.n_out}, {"stopped_eos", st_.eos}, {"stopped_word", st_.word}, {"stopped_limit", st_.limited}, {"stopping_word", st_.stop_word}});
-    return list({j});
+    Json all = list();
+    for (const Slot & s : st_.slot) {
+        if (&s - st_.slot >= cfg_.chats) break;
+        Json j = s.settings;
+        j["id"] = (int) (&s - st_.slot); j["id_task"] = s.task; j["state"] = (int) s.busy; j["prompt"] = s.prompt; j["n_prompt_tokens"] = s.n_prompt; j["n_prompt_tokens_processed"] = s.n_read;
+        j["next_token"] = obj({{"has_next_token", s.busy || s.task < 0}, {"n_remain", s.limit < 0 ? -1 : s.limit - s.n_out}, {"n_decoded", s.n_out}, {"stopped_eos", s.eos}, {"stopped_word", s.word}, {"stopped_limit", s.limited}, {"stopping_word", s.stop_word}});
+        all.push(j);
+    }
+    return all;
 }
 
 Json Api::health(const HttpRequest & r, int & status) {
-    bool busy; { std::lock_guard g(st_.mu); busy = st_.busy; }
-    Json j = obj({{"status", busy ? "no slot available" : "ok"}, {"slots_idle", busy ? 0 : 1}, {"slots_processing", busy ? 1 : 0}});
+    int n; { std::lock_guard g(st_.mu); n = st_.busy(); }
+    const bool busy = n == cfg_.chats;
+    Json j = obj({{"status", busy ? "no slot available" : "ok"}, {"slots_idle", cfg_.chats - n}, {"slots_processing", n}});
     if (r.param("include_slots")) j["slots"] = slots();
     if (busy && r.param("fail_on_no_slot")) status = 503;
     return j;
@@ -1066,16 +1123,16 @@ std::string Api::metrics() {
     put("requests_total", "counter", "Number of finished generations.", (double) st_.requests);
     put("prompt_tokens_seconds", "gauge", "Prompt throughput of the last request in tokens/s.", st_.last_read);
     put("predicted_tokens_seconds", "gauge", "Generation throughput of the last request in tokens/s.", st_.last_write);
-    put("kv_cache_usage_ratio", "gauge", "KV-cache usage. 1 means 100 percent usage.", (double) st_.held.size() / n_ctx_);
-    put("kv_cache_tokens", "gauge", "KV-cache tokens.", (double) st_.held.size());
-    put("requests_processing", "gauge", "Number of request processing.", st_.busy);
+    put("kv_cache_usage_ratio", "gauge", "KV-cache usage. 1 means 100 percent usage.", (double) st_.slot[0].held.size() / n_ctx_);
+    put("kv_cache_tokens", "gauge", "KV-cache tokens.", (double) st_.slot[0].held.size());
+    put("requests_processing", "gauge", "Number of request processing.", st_.busy());
     put("requests_deferred", "gauge", "Number of request deferred.", (double) waiting);
     return o;
 }
 
 Json Api::props() const {
     const Json can = obj({{"vision", cfg_.vision}, {"audio", false}});
-    return obj({{"system_prompt", ""}, {"model_alias", cfg_.alias}, {"model_path", cfg_.model_path}, {"default_generation_settings", settings_json(cfg_, n_ctx_, nullptr, cfg_.sampling.seed)}, {"total_slots", 1}, {"model_name", cfg_.alias},
+    return obj({{"system_prompt", ""}, {"model_alias", cfg_.alias}, {"model_path", cfg_.model_path}, {"default_generation_settings", settings_json(cfg_, n_ctx_, nullptr, cfg_.sampling.seed)}, {"total_slots", cfg_.chats}, {"model_name", cfg_.alias},
         {"chat_template", cfg_.chat_template}, {"chat_template_caps", Json::object()}, {"bos_token", tok_.piece(tok_.bos(), true)}, {"eos_token", tok_.piece(tok_.eos(), true)}, {"modalities", can}, {"n_ctx", n_ctx_}, {"cors_proxy_enabled", false}, {"build_info", cfg_.build}});
 }
 
@@ -1100,8 +1157,9 @@ void Api::route(const Ctx & c) {
         if (p == "/v1/props") return reply(c, obj({{"model_name", cfg_.alias}, {"model_path", cfg_.model_path}, {"modalities", obj({{"vision", cfg_.vision}, {"audio", false}})}, {"n_ctx", n_ctx_}}));
         if (p == "/slots") return reply(c, slots(), kPlainJson);
         if (p == "/slots/list") {
-            std::vector<int32_t> t; { std::lock_guard g(st_.mu); t = st_.held; }
-            return reply(c, list({obj({{"slot_id", 0}, {"token_count", t.size()}, {"prompt", tok_.decode(t, true)}})}));
+            Json all = list();
+            for (int i = 0; i < cfg_.chats; ++i) { std::vector<int32_t> t; { std::lock_guard g(st_.mu); t = st_.slot[i].held; } all.push(obj({{"slot_id", i}, {"token_count", t.size()}, {"prompt", tok_.decode(t, true)}})); }
+            return reply(c, all);
         }
         if (p == "/metrics") {
             HttpResponse r; r.type = "text/plain; version=0.0.4"; r.headers = c.cors; r.headers.emplace_back("Process-Start-Time-Unix", std::to_string(t_start_)); r.body = metrics();
@@ -1114,7 +1172,7 @@ void Api::route(const Ctx & c) {
         if (p == "/v1/chat/completions" || p == "/chat/completions") return generation(c, chat_request(body(c), Gen::Chat));
         if (p == "/v1/responses" || p == "/responses") return generation(c, chat_request(from_responses(body(c)), Gen::Responses));
         if (p == "/v1/messages") return generation(c, chat_request(from_messages(body(c)), Gen::Messages));
-        if (p == "/v1/messages/count_tokens") { std::vector<PictureAt> pics; return reply(c, obj({{"input_tokens", tokens(render(chat_request(from_messages(body(c)), Gen::Messages)), pics).size()}})); }
+        if (p == "/v1/messages/count_tokens") return aside(c, Gen::Messages, [this, call = c.call, g = std::make_shared<Gen>(chat_request(from_messages(body(c)), Gen::Messages))] { std::vector<PictureAt> pics; return obj({{"input_tokens", tokens(render(*g), pics, *call).size()}}); });
         if (p == "/apply-template") return reply(c, obj({{"prompt", render(chat_request(body(c), Gen::Chat)).text}}));
         if (p == "/completion" || p == "/completions") {
             const Json b = body(c);
@@ -1129,7 +1187,7 @@ void Api::route(const Ctx & c) {
             if (field(b, "echo", false)) throw std::runtime_error("Only no echo is supported");
             for (const char * k : {"best_of", "suffix"}) if (b.has(k)) throw std::runtime_error(std::string("Unsupported param: ") + k);
             Gen g = common(b, Gen::Text); g.prompt = b.at("prompt");
-            if (const int n = field(b, "logprobs", 0); n > 0) g.s.n_probs = std::min(n, tok_.size());
+            if (const int n = field(b, "logprobs", 0); n > 0) g.s.n_probs = std::min(n, MOST_PROBS);
             return generation(c, std::move(g));
         }
         if (p == "/infill") {
@@ -1163,7 +1221,15 @@ void Api::route(const Ctx & c) {
 }
 
 void Api::handle(HttpRequest req, Call call) {
-    Ctx c{req, std::move(call), {{"Access-Control-Allow-Origin", std::string(req.header("origin"))}}};
+    // A browser says which site a request comes from. Pages of others may not use the server, and so not read the chats either
+    const std::string origin(req.header("origin")), host(req.header("host"));
+    const bool listed = !origin.empty() && (cfg_.origins == "*" || ("," + cfg_.origins + ",").find("," + origin + ",") != std::string::npos);
+    Ctx c{req, std::move(call), {}};
+    if (listed || cfg_.origins == "*") c.cors.emplace_back("Access-Control-Allow-Origin", origin);
+    else if (!origin.empty() && origin != "http://" + host && origin != "https://" + host) {
+        c.call->respond(json_response(obj({{"error", obj({{"message", "Pages of " + origin.substr(0, 200) + " may not use this server (--allow-origin)"}, {"type", "permission_error"}, {"code", 403}})}}), 403, {}));
+        return;
+    }
     if (req.method == "OPTIONS") { // browsers ask without credentials
         HttpResponse r; r.type = "text/html"; r.headers = c.cors;
         r.headers.insert(r.headers.end(), {{"Access-Control-Allow-Credentials", "true"}, {"Access-Control-Allow-Headers", "*"}, {"Access-Control-Allow-Methods", "GET, POST"}});
@@ -1179,8 +1245,10 @@ void Api::handle(HttpRequest req, Call call) {
             return;
         }
     }
+    const Gen::Api api = p.rfind("/v1/messages", 0) == 0 ? Gen::Messages : Gen::Raw;
     try { route(c); }
-    catch (const std::exception & e) { fail(*c.call, e, p.rfind("/v1/messages", 0) == 0 ? Gen::Messages : Gen::Raw, c.cors); }
+    catch (const ApiError & e) { fail(*c.call, e, api, c.cors); }
+    catch (const std::exception & e) { fail(*c.call, invalid(e.what()), api, c.cors); } // the request's fault: a 5xx would be sent again
 }
 
 std::atomic<HttpServer *> g_http{nullptr};
@@ -1197,6 +1265,7 @@ int Api::run() {
     if (cfg_.on_listen) cfg_.on_listen(http_->port());
 
     std::thread io([this] {
+        unpin_thread(); // it would share the CPU of the engine's first thread, which the other 63 wait for
         http_->run([this] {
             std::deque<Job> left;
             { std::lock_guard g(mu_); stopping_ = true; left.swap(queue_); }

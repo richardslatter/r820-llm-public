@@ -1,8 +1,8 @@
 # r820-llm
 
-[![Real time: an 8,164-token prompt at 309 tok/s, then decode at 25.8 tok/s on average with the MTP draft](media/r820-deepseek-demo-top-speed.gif)](media/r820-deepseek-demo-top-speed.mp4?raw=true)
+https://github.com/user-attachments/assets/a6b57210-ad57-4abd-82e3-a5a84b595850
 
-Real time: an 8,164-token prompt at **309 tok/s**, then a bug fixed and three classes written back at **25.8 tok/s** on average, 26.8 over 3 s (1,433 tokens, nearly all of them copied: the draft's best case) ([MP4](media/r820-deepseek-demo-top-speed.mp4?raw=true)). An ordinary agent turn, with only the response shown, runs at 21.7 tok/s: it fixes a race, runs the tests and sums up ([MP4](media/r820-deepseek-demo-agent-chat.mp4?raw=true)). Both recorded on the abliterated model.
+Real time: an 8,164-token prompt at **315 tok/s**, then a bug fixed and three classes written back at **31.7 tok/s** on average, 33.5 over 3 s (1,433 tokens; the draft's best case) ([MP4](media/r820-deepseek-demo-top-speed.mp4?raw=true)). It opens with the result. Recorded on the abliterated model.
 
 DeepSeek V4.1 Flash (552B MoE) on a 2012 Dell PowerEdge R820, with no new parts.
 
@@ -14,13 +14,14 @@ DeepSeek V4.1 Flash (552B MoE) on a 2012 Dell PowerEdge R820, with no new parts.
 
 | Served, with the draft | ik_llama.cpp | r820d |
 |---|---:|---:|
-| Decode, new code with thinking on, 12k context (`tools/draftbench.py`) | 14.8 | **19.8** |
-| Decode, rewriting two classes (`tools/demo/prompt-inventory-classes.txt`) | 19.9 | **24.8** |
-| Decode, whole 150k agent session (`tools/agentbench.py`) | 13.8 | **19.4** |
-| Prefill, 5.7k tokens | 227 | **294** |
-| Prefill, whole 150k agent session | 201 | **277** |
+| Decode, new code with thinking on, 12k context (`tools/draftbench.py`) | 14.8 | **21.7** |
+| Decode, rewriting two classes (`tools/demo/prompt-inventory-classes.txt`) | 19.9 | **28.8** |
+| Decode, whole 150k agent session (`tools/agentbench.py`) | 13.8 | **21.7** |
+| Prefill, 5.7k tokens | 227 | **293** |
+| Prefill, 30k tokens | – | **350** |
+| Prefill, whole 150k agent session | 201 | **282** |
 
-tok/s. Same output quality: top tokens equal to the old engine's in 19 of 19 places, perplexity 2.810 (old: 2.786–2.853). A prompt of about 2,048 tokens reads no faster than before.
+tok/s. Same output quality: top tokens equal to the old engine's in 19 of 19 places, perplexity 2.810 (old: 2.786–2.853). A prompt of about 2,048 tokens reads no faster than before. Sampled answers vary by about 3% from run to run. Up to four chats run side by side: four short ones write 20 tok/s together, reading included, and a chat alone keeps its full speed.
 
 ## Setup
 
@@ -30,15 +31,15 @@ Ubuntu 26.04, NVIDIA driver 580, `nvidia-cuda-toolkit` 12.4, `g++-13` (nvcc's ho
 2. Download `UD-Q8_K_XL`, the DSpark draft and the image encoder from [unsloth/DeepSeek-V4.1-Flash-1214-GGUF](https://huggingface.co/unsloth/DeepSeek-V4.1-Flash-1214-GGUF) (~517 GB; the command is in the next script).
 3. `scripts/make-model.sh <download>` makes the model on a RAM disk in `/mnt/models` (~476 GiB). It is gone after a reboot. With `ABL=1` it also makes the abliterated model.
 4. `scripts/build-engine.sh` builds `r820d`, on the server.
-5. `engine/start.sh` serves it on :8080: OpenAI chat completions and responses, Anthropic messages, web UI, tools, thinking, images, 1M context. `VARIANT=abl` serves the abliterated model.
+5. `engine/start.sh` serves it on :8080: OpenAI chat completions and responses, Anthropic messages, web UI, tools, thinking, images, 1M context, up to four chats side by side. There is no key, so keep it on a network you trust. Pages of other web sites are refused unless `--allow-origin` lists them. `VARIANT=abl` serves the abliterated model.
 
 The abliterated model is the refusal edit published by D-Voss in [deepseek-v4.1-flash-1214-abliterated-ara](https://huggingface.co/D-Voss/deepseek-v4.1-flash-1214-abliterated-ara) (MIT), applied to 62 dense matrices before they are requantised. It takes 8 GB more, since the experts are shared, and runs at the same speed. Perplexity on wikitext is level with the standard model (2.81 and 2.84 ± 0.24).
 
-`system/` holds the host's settings. `grub-cmdline.txt` includes `mitigations=off`, which turns off the CPU's security mitigations: leave it out if the machine runs anything you don't trust. The power profile in the BIOS is performance, with C-states off, and a power cap left in the iDRAC cost a fifth of the speed until it was removed.
+`system/` holds the host's settings. `grub-cmdline.txt` includes `mitigations=off`, which turns off the CPU's security mitigations: leave it out if the machine runs anything you don't trust. `sbin/nvidia-match.sh`, run as root before the server starts, loads the driver module again when an update has replaced its files, without a reboot that would empty the RAM disk. The power profile in the BIOS is performance (C-states make no difference), and a power cap left in the iDRAC cost a fifth of the speed until it was removed.
 
 ## Decode
 
-64 threads. Each row adds one change to the row above; all but the last two are llama.cpp and ik_llama.cpp. The rows without a draft are `llama-bench` tg32. The rows from **+ MTP draft** on are served coding answers, which vary with what the model writes; best is short or repeated code. They were measured as each change arrived, so the first starts from 11.73, not 12.3.
+64 threads. Each row adds one change to the row above; all but the last four are llama.cpp and ik_llama.cpp. The rows without a draft are `llama-bench` tg32. The rows from **+ MTP draft** on are served coding answers, which vary with what the model writes; best is short or repeated code. They were measured as each change arrived, so the first starts from 11.73, not 12.3.
 
 | Change | tok/s |
 |---|---:|
@@ -68,9 +69,11 @@ The abliterated model is the refusal edit published by D-Voss in [deepseek-v4.1-
 | + Engram projections early, GPU weights without padding, with the draft | 12.7–13.8, best 20.6 |
 | + Indexer and part of batch attention in the persistent GPU kernel, activations over all four nodes | +7.8% at 10k, best 21.7 |
 | `r820d`: whole attention head groups on the GPU instead of half of every matmul, no graph, draft features from the right layers, up to 8 tokens a step | 18.9, best 25.7 |
-| **+ Index search and queries at the same time, faster attention and search kernels on the card, 0.70 of the output head there, a draft that ends sooner** | **19.8, best 26.8** |
+| + Index search and queries at the same time, faster attention and search kernels on the card, 0.70 of the output head there, a draft that ends sooner | 19.8, best 26.8 |
+| + Part of the experts' rows read through the neighbour sockets' idle request slots, prefetches in the kernels, two memory controller settings: same bits | +4% on replayed agent chats, best 29.5 |
+| **+ Copied text in steps of 16 tokens, stricter copies, a tool call's fixed text predicted, a sixth drafted token after a draft that stood whole** | **+1–2% on replayed agent chats, 21.7, best 33.5** |
 
-Without a draft `r820d` runs at 12.9 (800-token context). At 150k context with the draft, decode holds 17–20 tok/s (56–115 tokens an answer, so rough; the old engine: 13.1–14.7).
+Without a draft `r820d` runs at 12.9 (800-token context). At 150k context with the draft, decode holds 18–22 tok/s (65–84 tokens an answer, so rough; the old engine: 13.1–14.7).
 
 ## Prefill
 
@@ -89,9 +92,9 @@ Each row adds one change to the row above; all but the last are llama.cpp and ik
 | Decoder replay: layers 21–39 only on a prompt's last 256 tokens | 189–198 |
 | Sparse dp4a attention and indexer, PCIe read requests of 4096 bytes | 212 |
 | CPU and GPU expert work interleaved, 8-bit activations shared by a layer's experts | 228–235 |
-| **`r820d`: two batches in flight, experts streamed through a small pinned ring, new CPU expert kernel** | **274–324** |
+| **`r820d`: two batches in flight, experts streamed through a small pinned ring, new CPU expert kernel** | **282–350** |
 
-At 93k–150k context, prefill holds 298 tok/s (the old engine: 200); a single prompt of 151k tokens reads at 317. `r820d` runs the decoder layers on up to the last 1024 tokens of a prompt instead of 256: 256 cost about 0.01–0.02 nll on the first tokens of an answer, 1024 costs nothing measurable.
+At 93k–150k context, prefill holds 302 tok/s (the old engine: 200); a single prompt of 151k tokens reads at 317. `r820d` runs the decoder layers on up to the last 1024 tokens of a prompt instead of 256: 256 cost about 0.01–0.02 nll on the first tokens of an answer, 1024 costs nothing measurable.
 
 ## Images
 
@@ -118,7 +121,9 @@ Read right: 56 of 56 table cells, five of five bar heights, 24 numbers on 24 pic
 - **Pinning only the busiest experts,** to free the GPU memory the driver spends on page tables. Which are busy depends on the text: code prompts halved in speed.
 - **The draft on the GPU.** 10% slower than on the CPU.
 - **Longer drafts, draft trees, suffix drafts on shorter matches.** More experts to read than tokens gained.
-- **In `r820d`: draft trees, tokens a grammar forces, copies from matches under 14 tokens, draft limits that follow the speed.** One more token in a step costs about 30 ms of expert reads, so it has to stand about half the time.
+- **In `r820d`: draft trees, tokens a grammar forces, copies from matches under 20 tokens, draft limits that follow the speed.** One more token in a step costs about 30 ms of expert reads, so it has to stand about half the time.
+- **Another draft model (DSpine2, blocks of 8).** Replayed in whole rounds, at best: code +1.3%, edits +1.4%, prose -0.3%, JSON -1.2%.
+- **Dropping drafted tokens half-way through the layers, correcting the draft's output with a small trained layer.** +0.3% at best, and nothing.
 - **4-bit dense weights, 5 of 6 experts.** +5–11%, but KLD 0.07–0.15 against 0.018.
 - **Write-combined memory, prefetcher settings, a GPU overclock.** Slower, level, and locked by the driver.
 
